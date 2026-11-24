@@ -6,7 +6,10 @@ module lane_link #(
     parameter int ADDR_LINES = 5,
     parameter int K          = 32,
     parameter int OUT_MAX    = 64,  // the most output credits the downstream consumer may advertise
-    parameter int OUT_CRW    = 1    // out.credit width
+    parameter int OUT_CRW    = 1,   // out.credit width
+    // 1: from idle a group also starts with K words waiting, before the set's last word (a set longer than the FIFO streams in; N64 and
+    // beyond, Soham 2026-11-24); 0: only on the last word, as before
+    parameter bit EARLY_START = 1'b0
 ) (
     input logic clk_i,
     input logic rstn_i,
@@ -35,6 +38,9 @@ module lane_link #(
   // Output link: the credits held.
   logic [OCW-1:0] out_cnt;
 
+  if (EARLY_START && K > (1 << ADDR_LINES)) begin : G_BAD_EARLY  // a full group must fit the FIFO, or no early start could happen
+    $fatal(1, "lane_link: EARLY_START needs K %0d at most the FIFO's %0d words", K, 1 << ADDR_LINES);
+  end
   if (OUT_MAX < K) begin : G_BAD_OUT_MAX
     $fatal(1, "lane_link: OUT_MAX %0d is below K %0d, so no group could start", OUT_MAX, K);
   end
@@ -57,8 +63,8 @@ module lane_link #(
   assign out.put   = res_put_i;
   assign out.data  = res_data_i;
 
-  // A set waits in the FIFO for its last put; G_NEXT then takes whatever is queued.
-  assign grp_go_o = (fifo_count_i != '0) && out_ok_o && ((idle_i && last_pend) || next_i);
+  // A set waits in the FIFO for its last put (or, EARLY_START, for a full group of K); G_NEXT then takes whatever is queued.
+  assign grp_go_o = (fifo_count_i != '0) && out_ok_o && ((idle_i && (last_pend || (EARLY_START && int'(fifo_count_i) >= K))) || next_i);
 
   always_ff @(posedge clk_i or negedge rstn_i) begin
     if (!rstn_i) begin

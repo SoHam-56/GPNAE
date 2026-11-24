@@ -18,7 +18,8 @@ module gpnae
     parameter int K             = 32,  // elements per barrel group: at least the Horner loop + 1 (barrel_mac's MIN_PER, 18 in fp32)
     parameter int TAIL_CONTEXTS = 8,   // bf16: elements the fp32 tail works on at once
     parameter int OUT_MAX       = 64,  // the most output credits the downstream consumer may advertise
-    parameter int OUT_CRW       = 1    // out.credit width
+    parameter int OUT_CRW       = 1,   // out.credit width
+    parameter bit EARLY_START   = 1'b0  // lane_link: a group may start with K words waiting, before the set's last word
 ) (
     input logic clk_i,
     input logic rstn_i,
@@ -171,7 +172,8 @@ module gpnae
       .ADDR_LINES(ADDR_LINES),
       .K         (K),
       .OUT_MAX   (OUT_MAX),
-      .OUT_CRW   (OUT_CRW)
+      .OUT_CRW   (OUT_CRW),
+      .EARLY_START(EARLY_START)
   ) link (
       .clk_i       (clk_i),
       .rstn_i      (rstn_i),
