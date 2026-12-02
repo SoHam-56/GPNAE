@@ -291,38 +291,51 @@ module gpnae
                                       .b_v_o(pb_v), .b_idx_o(pb_idx), .b_data_o(pb_data), .c_v_o(pc_v), .c_idx_o(pc_idx), .c_data_o(pc_data));
 
   // ── bf16's fp32 tail for negative sigmoid past its Q set; its elements run beside the group, results parked until emit ──
-  // The tail's elements in a FIFO of indices, pushed as act_in classifies them: it classifies in index order, so the FIFO's head is
-  // always the lowest pending element, as the one-hot pick over tail_pend found it, with no K-wide priority chain (tail_pend -> the
-  // pick -> TAILU/id, x was the bf16 top's 1.059 ns at ee4faf2). The head moves into a stage register (tq_*) when the stage is empty or
-  // leaves this cycle, and the tail takes the stage: one cycle more per tail start, one start a cycle as before.
-  logic [SW-1:0]         tf_mem[K];
-  logic [SW:0]           tf_wr, tf_rd;
-  logic [SW-1:0]         tf_hd;
+  // The tail's elements in a shift queue of {index, word}, pushed as act_in classifies them: it classifies in index order, so entry 0
+  // is always the lowest pending element, as the one-hot pick over tail_pend found it, with no K-wide priority chain (tail_pend -> the
+  // pick -> TAILU/id, x was the bf16 top's 1.059 ns at ee4faf2). The word rides beside act_in (its latency is fixed), so the queue
+  // holds it and nothing selects it by index: a FIFO of indices read through tf_rd, then in_buf at that index (two K:1 selects in
+  // series) was the bf16 top's LANE 1.122 ns at 25e4552. A push lands at the fill count's one-hot (less one when the head leaves the
+  // same cycle); every entry moves down one when the head leaves. Entry 0 moves into a stage register (tq_*) when the stage is empty
+  // or leaves this cycle, and the tail takes the stage: one cycle more per tail start, one start a cycle, as before.
+  logic [DATA_WIDTH-1:0] ai_wd[ACT_IN_LAT];  // fifo_data_o beside act_in: ai_wd[ACT_IN_LAT-1] is ai_idx's word
+  logic [SW-1:0]         tfq_idx[K];
+  logic [DATA_WIDTH-1:0] tfq_word[K];
+  logic [K:0]            tf_oh;  // one-hot of the queue's fill count
+  logic                  tf_push;
   logic                  tq_v, tail_take;
   /* verilator lint_off UNUSEDSIGNAL */  // the tail's inputs: unread without it, and its |x| drops the sign
   logic [SW-1:0]         tq_idx;
   logic [DATA_WIDTH-1:0] tq_word;
   /* verilator lint_on UNUSEDSIGNAL */
-  assign tf_hd      = tf_mem[tf_rd[SW-1:0]];
-  assign tail_next  = tf_hd;
+  assign tf_push    = ai_v && ai_kind == K_TAIL;
+  assign tail_next  = tfq_idx[0];
   assign tail_start = tq_v && tail_ready;
-  assign tail_take  = (tf_wr != tf_rd) && (!tq_v || tail_start);
+  assign tail_take  = !tf_oh[0] && (!tq_v || tail_start);
   always_ff @(posedge clk_i or negedge rstn_i)
     if (!rstn_i) begin
       tq_v  <= 1'b0;
-      tf_wr <= '0;
-      tf_rd <= '0;
+      tf_oh <= (K + 1)'(1);
     end else begin
       if (tail_take) tq_v <= 1'b1;
       else if (tail_start) tq_v <= 1'b0;
-      if (ai_v && ai_kind == K_TAIL) tf_wr <= tf_wr + 1'b1;
-      if (tail_take) tf_rd <= tf_rd + 1'b1;
+      if (tf_push && !tail_take) tf_oh <= tf_oh << 1;
+      else if (!tf_push && tail_take) tf_oh <= tf_oh >> 1;
     end
-  always_ff @(posedge clk_i) begin  // no reset: read only behind tf_wr / with tq_v
-    if (ai_v && ai_kind == K_TAIL) tf_mem[tf_wr[SW-1:0]] <= ai_idx;
+  always_ff @(posedge clk_i) begin  // no reset: read only below the fill count / with tq_v
+    ai_wd[0] <= fifo_data_o;
+    for (int d = 1; d < ACT_IN_LAT; d++) ai_wd[d] <= ai_wd[d-1];
+    for (int e = 0; e < K; e++)
+      if (tf_push && (tail_take ? tf_oh[e+1] : tf_oh[e])) begin
+        tfq_idx[e]  <= ai_idx;
+        tfq_word[e] <= ai_wd[ACT_IN_LAT-1];
+      end else if (tail_take && e < K - 1) begin
+        tfq_idx[e]  <= tfq_idx[(e < K - 1) ? e + 1 : e];
+        tfq_word[e] <= tfq_word[(e < K - 1) ? e + 1 : e];
+      end
     if (tail_take) begin
-      tq_idx  <= tf_hd;
-      tq_word <= in_buf[tf_hd];
+      tq_idx  <= tfq_idx[0];
+      tq_word <= tfq_word[0];
     end
   end
 `ifndef SYNTHESIS
@@ -330,20 +343,25 @@ module gpnae
   // As sized wires and loops, not casts inside the property (xsim misreads those: see a_rx_ahead).
   logic [K-1:0] pend_oh, hd_oh;
   logic [SW:0]  tf_cnt, pend_cnt;
-  assign tf_cnt = tf_wr - tf_rd;
+  always_comb begin
+    tf_cnt = '0;
+    for (int ts = 0; ts <= K; ts++) if (tf_oh[ts]) tf_cnt = (SW + 1)'(ts);
+  end
   always_comb begin
     pend_oh  = '0;
     hd_oh    = '0;
     pend_cnt = '0;
     for (int ts = K - 1; ts >= 0; ts--) if (tail_pend[ts]) pend_oh = '0 | (K'(1) << ts);
     for (int ts = 0; ts < K; ts++) begin
-      hd_oh[ts] = (tf_hd == ts[SW-1:0]);
+      hd_oh[ts] = (tfq_idx[0] == ts[SW-1:0]);
       pend_cnt  = pend_cnt + {{SW{1'b0}}, tail_pend[ts]};
     end
   end
   a_tail_fifo: assert property (@(posedge clk_i) disable iff (!rstn_i)
-      tf_cnt == pend_cnt && ((tf_wr == tf_rd) || pend_oh == hd_oh))
-    else $error("gpnae: a_tail_fifo: %0d in the FIFO (head %0d) against %0d pending (%h)", tf_cnt, tf_hd, pend_cnt, tail_pend);
+      tf_cnt == pend_cnt && $onehot(tf_oh) && (tf_oh[0] || pend_oh == hd_oh))
+    else $error("gpnae: a_tail_fifo: %0d in the queue (head %0d) against %0d pending (%h)", tf_cnt, tfq_idx[0], pend_cnt, tail_pend);
+  a_tail_word: assert property (@(posedge clk_i) disable iff (!rstn_i) tf_push |-> ai_wd[ACT_IN_LAT-1] == in_buf[ai_idx])
+    else $error("gpnae: a_tail_word: the word beside act_in is not element %0d's captured word", ai_idx);
 `endif
 
   if (TAIL) begin : G_TAIL
