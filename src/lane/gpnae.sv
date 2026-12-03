@@ -296,29 +296,35 @@ module gpnae
   // pick -> TAILU/id, x was the bf16 top's 1.059 ns at ee4faf2). The word rides beside act_in (its latency is fixed), so the queue
   // holds it and nothing selects it by index: a FIFO of indices read through tf_rd, then in_buf at that index (two K:1 selects in
   // series) was the bf16 top's LANE 1.122 ns at 25e4552. A push lands at the fill count's one-hot (less one when the head leaves the
-  // same cycle); every entry moves down one when the head leaves. Entry 0 moves into a stage register (tq_*) when the stage is empty
-  // or leaves this cycle, and the tail takes the stage: one cycle more per tail start, one start a cycle, as before.
+  // same cycle); every entry moves down one when the head leaves. Entry 0 moves into a two-entry stage (tq_* in front, tq1_* behind)
+  // whenever the stage's second entry is empty, and the tail takes the stage's front: one cycle more per tail start, one start a cycle,
+  // as before. The queue's take reads only registers (the fill count, tq1_v): with a one-entry stage it waited on the tail's ready
+  // (a context free, TAILU/st -> ready_o -> start -> take) and fanned out to every entry's enable, the bf16 block's 0.942 ns at
+  // 5ed7e7c (G_TAIL.TAILU/st_reg -> tfq_word_reg). The front is valid whenever the one-entry stage was, so every start is unchanged.
   logic [DATA_WIDTH-1:0] ai_wd[ACT_IN_LAT];  // fifo_data_o beside act_in: ai_wd[ACT_IN_LAT-1] is ai_idx's word
   logic [SW-1:0]         tfq_idx[K];
   logic [DATA_WIDTH-1:0] tfq_word[K];
   logic [K:0]            tf_oh;  // one-hot of the queue's fill count
   logic                  tf_push;
-  logic                  tq_v, tail_take;
+  logic                  tq_v, tq1_v, tail_take;
   /* verilator lint_off UNUSEDSIGNAL */  // the tail's inputs: unread without it, and its |x| drops the sign
   logic [SW-1:0]         tq_idx;
   logic [DATA_WIDTH-1:0] tq_word;
   /* verilator lint_on UNUSEDSIGNAL */
+  logic [SW-1:0]         tq1_idx;
+  logic [DATA_WIDTH-1:0] tq1_word;
   assign tf_push    = ai_v && ai_kind == K_TAIL;
   assign tail_next  = tfq_idx[0];
   assign tail_start = tq_v && tail_ready;
-  assign tail_take  = !tf_oh[0] && (!tq_v || tail_start);
+  assign tail_take  = !tf_oh[0] && !tq1_v;
   always_ff @(posedge clk_i or negedge rstn_i)
     if (!rstn_i) begin
       tq_v  <= 1'b0;
+      tq1_v <= 1'b0;
       tf_oh <= (K + 1)'(1);
     end else begin
-      if (tail_take) tq_v <= 1'b1;
-      else if (tail_start) tq_v <= 1'b0;
+      tq_v  <= (tq_v && !tail_start) || tq1_v || tail_take;
+      tq1_v <= (tq1_v && !tail_start) || (tq_v && !tail_start && tail_take);
       if (tf_push && !tail_take) tf_oh <= tf_oh << 1;
       else if (!tf_push && tail_take) tf_oh <= tf_oh >> 1;
     end
@@ -333,9 +339,13 @@ module gpnae
         tfq_idx[e]  <= tfq_idx[(e < K - 1) ? e + 1 : e];
         tfq_word[e] <= tfq_word[(e < K - 1) ? e + 1 : e];
       end
-    if (tail_take) begin
-      tq_idx  <= tfq_idx[0];
-      tq_word <= tfq_word[0];
+    if (tail_start || !tq_v) begin  // the front leaves or is empty: the second entry moves up, else entry 0 when taken
+      tq_idx  <= tq1_v ? tq1_idx : tfq_idx[0];
+      tq_word <= tq1_v ? tq1_word : tfq_word[0];
+    end
+    if (!tq1_v) begin  // written when empty (it holds a value only with tq1_v, set by a take behind a staying front)
+      tq1_idx  <= tfq_idx[0];
+      tq1_word <= tfq_word[0];
     end
   end
 `ifndef SYNTHESIS
@@ -463,6 +473,12 @@ module gpnae
   a_tail_stage: assert property (@(posedge clk_i) disable iff (!rstn_i) tq_v |-> (tail_buf[tq_idx] && !tail_pend[tq_idx] && !trdy[tq_idx]
                                                                                     && tq_word == in_buf[tq_idx]))
     else $error("gpnae: a_tail_stage: the staged tail element %0d is not one waiting for the tail, or its word moved", tq_idx);
+  // The stage's second entry: only behind a front, waiting for the tail, after the front in index order, its word in place.
+  a_tail_stage1: assert property (@(posedge clk_i) disable iff (!rstn_i) tq1_v |-> (tq_v && tq1_idx > tq_idx && tail_buf[tq1_idx]
+                                                                                       && !tail_pend[tq1_idx] && !trdy[tq1_idx]
+                                                                                       && tq1_word == in_buf[tq1_idx]))
+    else $error("gpnae: a_tail_stage1: the stage's second entry %0d (front %0d, %b) is not one waiting behind it, or its word moved",
+                tq1_idx, tq_idx, tq_v);
   a_last_regs: assert property (@(posedge clk_i) disable iff (!rstn_i)
       grp_last == grp_n - 1'b1 && (gstate == G_IDLE || gstate == G_CAP || gstate == G_NEXT || n_last == n_elems - 1'b1))
     else $error("gpnae: a_last_regs: grp_last %0d (grp_n %0d) or n_last %0d (n_elems %0d) off", grp_last, grp_n, n_last, n_elems);
@@ -700,7 +716,7 @@ module gpnae
   end
 
   // The load interlock: a group in flight reads the memory every cycle, so a write lands only while the lane holds no element.
-  assign lane_idle = (gstate == G_IDLE) && (fifo_count == '0) && !tail_busy && !tq_v;
+  assign lane_idle = (gstate == G_IDLE) && (fifo_count == '0) && !tail_busy && !tq_v;  // tq1_v only with tq_v
   assign coef_we   = coef_wr_i && lane_idle;  // decided now, written at the next edge
   assign idle_o    = lane_idle;
 
