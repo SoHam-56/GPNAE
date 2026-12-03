@@ -44,6 +44,10 @@ module gpnae
   localparam int ACT_IN_LAT = sienna_fmt_pkg::ACT_IN_LATENCY;  // gpnae_act_in, valid_i to valid_o
   localparam int AL = sienna_fmt_pkg::LANE_ADD_LATENCY;  // gpnae_post's add path, before the second pass reads it
   localparam bit TAIL = sienna_fmt_pkg::HAS_FLOAT_TAIL;
+  // fp32's second post pass, E (1 - E) for negative sigmoid past its pieces: a float build without the tail (gpnae_act_in's EXP_ON_MAC).
+  // Each format's extra kind (K_TAIL, K_EXP) drives bookkeeping in the shared lane; its enables are ANDed with these constants, so the
+  // other formats' netlists hold none of it (synthesis cannot prove a registered kind never takes a value; a_kind_format checks it does not).
+  localparam bit EXP_PASS = !TAIL && !sienna_fmt_pkg::HAS_REQUANT_EPILOGUE;  // fp32: no float tail (bf16) and no requantize (int8)
   localparam int FN_SELU = 0, FN_SIG = 1, FN_TANH = 2;
 
   typedef enum logic [3:0] {
@@ -279,10 +283,10 @@ module gpnae
   assign q_in   = first_q ? in_buf[0] : rn_in;
   assign q_aux  = first_q ? aux_buf[0] : rn_aux;
   assign q_pol  = first_q ? pol_buf[0] : rn_pol;
-  assign q_e    = first_q ? e_buf[0] : rn_e;
+  assign q_e    = !EXP_PASS ? '0 : first_q ? e_buf[0] : rn_e;  // read only by the second pass
   assign pi         = iss_idx[SW-1:0];
   assign post_issue = (gstate == G_POST);
-  assign post_pass2 = (gstate == G_POST2) && (q_kind == K_EXP);
+  assign post_pass2 = EXP_PASS && (gstate == G_POST2) && (q_kind == K_EXP);
   gpnae_post #(.IW(SW), .K(K)) POSTS (.clk_i(clk_i), .rstn_i(rstn_i), .issue_i(post_issue), .pass2_i(post_pass2), .idx_i(pi),
                                       .kind_i(q_kind), .neg_i(q_neg), .fn_i(fn_q), .x_i(q_in), .aux_i(q_aux),
                                       .p_i(q_pol), .e_i(q_e), .par_i(par_i), .byp_x_i(fifo_data_o),
@@ -313,10 +317,10 @@ module gpnae
   /* verilator lint_on UNUSEDSIGNAL */
   logic [SW-1:0]         tq1_idx;
   logic [DATA_WIDTH-1:0] tq1_word;
-  assign tf_push    = ai_v && ai_kind == K_TAIL;
+  assign tf_push    = TAIL && ai_v && ai_kind == K_TAIL;
   assign tail_next  = tfq_idx[0];
   assign tail_start = tq_v && tail_ready;
-  assign tail_take  = !tf_oh[0] && !tq1_v;
+  assign tail_take  = TAIL && !tf_oh[0] && !tq1_v;
   always_ff @(posedge clk_i or negedge rstn_i)
     if (!rstn_i) begin
       tq_v  <= 1'b0;
@@ -488,7 +492,7 @@ module gpnae
   logic                  e_tail, e_trdy, e_rdy;
   logic [DATA_WIDTH-1:0] e_tres, e_res;
   always_comb begin
-    e_tail = |(emit_oh & tail_buf);
+    e_tail = TAIL && |(emit_oh & tail_buf);
     e_trdy = |(emit_oh & trdy);
     e_rdy  = |(emit_oh & res_rdy);
     e_tres = '0;
@@ -539,11 +543,11 @@ module gpnae
 
       // Classified elements: tail elements wait for a context; an exp element asks for the second pass.
       if (ai_v) begin
-        if (ai_kind == K_TAIL) begin
+        if (TAIL && ai_kind == K_TAIL) begin
           tail_buf[ai_idx]  <= 1'b1;
           tail_pend[ai_idx] <= 1'b1;
         end
-        if (ai_kind == K_EXP) has_exp <= 1'b1;
+        if (EXP_PASS && ai_kind == K_EXP) has_exp <= 1'b1;
       end
       if (tail_take) tail_pend[tail_next] <= 1'b0;  // into the stage
       if (tail_done) trdy[tail_idx] <= 1'b1;
@@ -632,7 +636,7 @@ module gpnae
           if (iss_idx == n_last) begin  // idx + 1 == n_elems ahead of gstate and emit_idx was fp32's 1.08 ns; n_elems - 1 too, at ee4faf2
             iss_idx   <= '0;
             drain_cnt <= '0;
-            gstate    <= has_exp ? G_XWAIT : G_EMIT;
+            gstate    <= (EXP_PASS && has_exp) ? G_XWAIT : G_EMIT;
           end else iss_idx <= iss_idx + 1;
         end
 
@@ -723,7 +727,7 @@ module gpnae
 `ifndef SYNTHESIS
   // The post prefetch: every issue, either pass, carries the issuing element's own words.
   a_post_prefetch: assert property (@(posedge clk_i) disable iff (!rstn_i) (gstate == G_POST || gstate == G_POST2) |->
-      q_kind == kind_buf[pi] && q_neg == neg_buf[pi] && q_in == in_buf[pi] && q_aux == aux_buf[pi] && q_pol == pol_buf[pi] && q_e == e_buf[pi])
+      q_kind == kind_buf[pi] && q_neg == neg_buf[pi] && q_in == in_buf[pi] && q_aux == aux_buf[pi] && q_pol == pol_buf[pi] && (!EXP_PASS || q_e == e_buf[pi]))
     else $error("gpnae: a_post_prefetch: element %0d issued with prefetched words that are not its own", pi);
   // No write reaches the memory while the lane holds an element. Both terms are registered.
   logic we_seen, idle_seen;
@@ -755,6 +759,9 @@ module gpnae
   always_ff @(posedge clk_i or negedge rstn_i)
     if (!rstn_i) start_seen <= 1'b0;
     else start_seen <= (gstate == G_IDLE || gstate == G_NEXT) && grp_go;
+  // The kinds the gating above ignores never occur in a format that does not build their path.
+  a_kind_format: assert property (@(posedge clk_i) disable iff (!rstn_i) ai_v |-> ((TAIL || ai_kind != K_TAIL) && (EXP_PASS || ai_kind != K_EXP)))
+    else $error("gpnae: a_kind_format: element %0d has kind %0d, whose path this build does not have", $sampled(ai_idx), $sampled(ai_kind));
   a_tier_valid: assert property (@(posedge clk_i) disable iff (!rstn_i) start_seen |-> (int'(tier_q) < NUM_TIERS))
     else $error("gpnae: a_tier_valid: tier %0d does not exist (0 to %0d)", tier_q, NUM_TIERS - 1);
 `endif

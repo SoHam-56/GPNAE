@@ -186,6 +186,7 @@ module gpnae_post
   localparam int AL = sienna_fmt_pkg::LANE_ADD_LATENCY;
   localparam logic [ACT_W-1:0] S = {1'b1, {(ACT_W - 1) {1'b0}}};
   localparam int SW = $clog2(K);
+  localparam bit EXP_PASS = !sienna_fmt_pkg::HAS_FLOAT_TAIL;  // fp32's K_EXP: its 1 - E and second pass, none of it in bf16
 
   // B: the multiply's operands, result, valid, and the tags riding beside it; d_buf holds fp32's 1 - E for the second pass.
   logic [ACT_W-1:0] d_buf[K];
@@ -233,8 +234,8 @@ module gpnae_post
     end
   always_ff @(posedge clk_i) begin
     if (m_go) begin
-      m_a <= pass2_i ? e_i : x_i;
-      m_b <= pass2_i ? d_buf[idx_i[SW-1:0]] : (kind_i == K_LIN) ? LAMBDA : (kind_i == K_ONE) ? ONE : p_i;
+      m_a <= (EXP_PASS && pass2_i) ? e_i : x_i;
+      m_b <= (EXP_PASS && pass2_i) ? d_buf[idx_i[SW-1:0]] : (kind_i == K_LIN) ? LAMBDA : (kind_i == K_ONE) ? ONE : p_i;
     end
     mt_idx[0] <= idx_i;
     for (int i = 1; i <= ML; i++) mt_idx[i] <= mt_idx[i-1];
@@ -246,7 +247,7 @@ module gpnae_post
   assign b_data_o = m_y;
 
   // C: one add per issue, a cycle after it: P - 1 with the sign flipped (1 - P), or fp32's 1 - E into d_buf.
-  assign d_go = issue_i && (kind_i == K_REFL || kind_i == K_EXP);
+  assign d_go = issue_i && (kind_i == K_REFL || (EXP_PASS && kind_i == K_EXP));
   always_ff @(posedge clk_i or negedge rstn_i)
     if (!rstn_i) begin
       d_v     <= 1'b0;
@@ -255,12 +256,12 @@ module gpnae_post
     end else begin
       d_v     <= d_go;
       dt_v    <= {dt_v[AL-1:0], d_go};
-      dt_keep <= {dt_keep[AL-1:0], kind_i == K_EXP};
+      dt_keep <= {dt_keep[AL-1:0], EXP_PASS && kind_i == K_EXP};
     end
   always_ff @(posedge clk_i) begin
     if (d_go) begin
-      d_a <= (kind_i == K_EXP) ? ONE : p_i;
-      d_b <= (kind_i == K_EXP) ? (e_i ^ S) : NEG_ONE;
+      d_a <= (EXP_PASS && kind_i == K_EXP) ? ONE : p_i;
+      d_b <= (EXP_PASS && kind_i == K_EXP) ? (e_i ^ S) : NEG_ONE;
     end
     dt_idx[0] <= idx_i;
     for (int i = 1; i <= AL; i++) dt_idx[i] <= dt_idx[i-1];
