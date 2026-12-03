@@ -73,10 +73,16 @@ module gpnae_tail
   logic [ 7:0] sp_n;
   logic [31:0] sp_f;
   logic        sp_under;
-  // In-order units: a FIFO of issuing contexts pairs each result with its owner, whatever the latency.
-  logic [CW-1:0] mq[C], aq[C];
-  logic [CW:0] mq_wr, mq_rd, aq_wr, aq_rd;
-  logic [CW-1:0] m_owner, a_owner;
+  // In-order units: a shift queue of the issuing contexts' one-hot grants pairs each result with its owner, whatever the latency. The
+  // head is entry 0, a register, and each context's result flag one bit of it: a FIFO of encoded owners read at aq_rd, then compared
+  // with every context (aq_rd -> aq[aq_rd] -> == c -> the state's update) was the bf16 top's LN_TAIL at 5ed7e7c (1.016 ns, 17 levels).
+  // A push lands at the fill count's one-hot (less one when the head leaves the same cycle); every entry moves down when it leaves.
+  logic [C-1:0] mo[C], ao[C];  // entry 0 is the owner of the unit's next result
+  logic [C:0]   mo_n, ao_n;  // one-hot fill counts
+  logic         m_pop, a_pop;
+  // The tier's set, registered here: the caller holds it while busy_o, and no context reads it before its multiply returns, so the
+  // register is that set whenever one is read (gpnae's tier_q -> its set -> coef[j] / deg / newton -> aa, st was LN_TAIL's 0.97 ns).
+  tail_t set_q;
 
   // E = P 2^-n by an exponent subtract: 0 where that leaves the normal range.
   /* verilator lint_off UNUSEDSIGNAL */
@@ -103,7 +109,7 @@ module gpnae_tail
         case (st[c])
           T_K:    begin rq_m[c] = 1'b1; rq_ma[c] = x[c]; rq_mb[c] = LOG2E; end
           T_HMUL: begin rq_m[c] = 1'b1; rq_ma[c] = f[c]; rq_mb[c] = acc[c]; end
-          T_HADD: begin rq_a[c] = 1'b1; rq_aa[c] = set_i.coef[j[c]]; rq_ab[c] = tmp[c]; end
+          T_HADD: begin rq_a[c] = 1'b1; rq_aa[c] = set_q.coef[j[c]]; rq_ab[c] = tmp[c]; end
           T_ND:   begin rq_a[c] = 1'b1; rq_aa[c] = ONE; rq_ab[c] = e[c]; end
           T_NY0:  begin rq_a[c] = 1'b1; rq_aa[c] = Y0; rq_ab[c] = {1'b1, d[c][30:23] - 8'd1, d[c][22:0]}; end  // -D/2, D >= 1
           T_NDY:  begin rq_m[c] = 1'b1; rq_ma[c] = d[c]; rq_mb[c] = y[c]; end
@@ -177,33 +183,35 @@ module gpnae_tail
   // k's split, on the multiplier's result.
   gpnae_exp_split SPLIT (.clk_i(clk_i), .k_i(mul_res), .n_o(sp_n), .f_o(sp_f), .under_o(sp_under));
 
-  // The in-order FIFOs' heads: the owner of each unit's next result.
   always_ff @(posedge clk_i) {mul_a, mul_b, add_a, add_b} <= {mul_a_n, mul_b_n, add_a_n, add_b_n};  // read only with mul_valid / add_valid
-  assign m_owner = mq[mq_rd[CW-1:0]];
-  assign a_owner = aq[aq_rd[CW-1:0]];
+  always_ff @(posedge clk_i) set_q <= set_i;  // read only by busy contexts, after their multiply (a_set_q)
 
+  // The owner queues: pushed with each grant, popped with each result.
+  assign m_pop = mul_done_qq;
+  assign a_pop = add_done;
   always_ff @(posedge clk_i or negedge rstn_i) begin
     if (!rstn_i) begin
       mul_valid <= 1'b0;
       add_valid <= 1'b0;
-      mq_wr <= '0; mq_rd <= '0; aq_wr <= '0; aq_rd <= '0;
-      for (int c = 0; c < C; c++) begin
-        mq[c] <= '0;
-        aq[c] <= '0;
+      mo_n <= (C + 1)'(1);
+      ao_n <= (C + 1)'(1);
+      for (int i = 0; i < C; i++) begin
+        mo[i] <= '0;
+        ao[i] <= '0;
       end
     end else begin
       mul_valid <= mgnt_v;
       add_valid <= agnt_v;
-      if (mgnt_v) begin
-        mq[mq_wr[CW-1:0]] <= mgnt;
-        mq_wr <= (mq_wr == (CW+1)'(C - 1)) ? '0 : mq_wr + 1'b1;
+      if (mgnt_v && !m_pop) mo_n <= mo_n << 1;
+      else if (!mgnt_v && m_pop) mo_n <= mo_n >> 1;
+      if (agnt_v && !a_pop) ao_n <= ao_n << 1;
+      else if (!agnt_v && a_pop) ao_n <= ao_n >> 1;
+      for (int i = 0; i < C; i++) begin
+        if (mgnt_v && (m_pop ? mo_n[i+1] : mo_n[i])) mo[i] <= mgoh;
+        else if (m_pop) mo[i] <= (i < C - 1) ? mo[(i < C - 1) ? i + 1 : i] : '0;
+        if (agnt_v && (a_pop ? ao_n[i+1] : ao_n[i])) ao[i] <= agoh;
+        else if (a_pop) ao[i] <= (i < C - 1) ? ao[(i < C - 1) ? i + 1 : i] : '0;
       end
-      if (agnt_v) begin
-        aq[aq_wr[CW-1:0]] <= agnt;
-        aq_wr <= (aq_wr == (CW+1)'(C - 1)) ? '0 : aq_wr + 1'b1;
-      end
-      if (mul_done_qq) mq_rd <= (mq_rd == (CW+1)'(C - 1)) ? '0 : mq_rd + 1'b1;
-      if (add_done) aq_rd <= (aq_rd == (CW+1)'(C - 1)) ? '0 : aq_rd + 1'b1;
     end
   end
 
@@ -229,8 +237,8 @@ module gpnae_tail
         idx_o    <= id[out_c];
       end
       for (int c = 0; c < C; c++) begin
-        automatic logic mres = mul_done_qq && (m_owner == CW'(c));
-        automatic logic ares = add_done && (a_owner == CW'(c));
+        automatic logic mres = m_pop && mo[0][c];
+        automatic logic ares = a_pop && ao[0][c];
         if ((mgnt_v && mgnt == CW'(c)) || (agnt_v && agnt == CW'(c))) issued[c] <= 1'b1;
         case (st[c])
           T_IDLE:
@@ -246,7 +254,7 @@ module gpnae_tail
             n[c]      <= sp_n;
             f[c]      <= sp_f;
             acc[c]    <= '0;
-            j[c]      <= set_i.deg;
+            j[c]      <= set_q.deg;
             e[c]      <= '0;
             st[c]     <= sp_under ? T_ND : T_HMUL;  // E below every normal value: 0
           end
@@ -277,9 +285,9 @@ module gpnae_tail
 
           T_NY0: if (ares) begin
             y[c]      <= add_res;
-            k[c]      <= set_i.newton;
+            k[c]      <= set_q.newton;
             issued[c] <= 1'b0;
-            st[c]     <= (set_i.newton == 2'd0) ? T_NS : T_NDY;
+            st[c]     <= (set_q.newton == 2'd0) ? T_NS : T_NDY;
           end
 
           T_NDY: if (mres) begin
@@ -332,5 +340,28 @@ module gpnae_tail
   end
   a_set_stable: assert property (@(posedge clk_i) disable iff (!rstn_i) (busy_o && $past(busy_o)) |-> $stable(set_i))
     else $error("gpnae_tail: a_set_stable: the tier's set changed while an element was in the tail");
+  // The registered set is the caller's whenever a context can read it (a context reads it only after its first multiply returns).
+  a_set_q: assert property (@(posedge clk_i) disable iff (!rstn_i) (busy_o && $past(busy_o)) |-> set_q == set_i)
+    else $error("gpnae_tail: a_set_q: the registered set differs from the caller's while busy");
+  // The owner queues against the FIFOs of encoded owners they replace: each result's owner is the context granted that unit in order.
+  logic [CW-1:0] mq[C], aq[C];
+  logic [CW:0] mq_wr, mq_rd, aq_wr, aq_rd;
+  always_ff @(posedge clk_i or negedge rstn_i)
+    if (!rstn_i) begin
+      mq_wr <= '0; mq_rd <= '0; aq_wr <= '0; aq_rd <= '0;
+    end else begin
+      if (mgnt_v) begin mq[mq_wr[CW-1:0]] <= mgnt; mq_wr <= (mq_wr == (CW+1)'(C - 1)) ? '0 : mq_wr + 1'b1; end
+      if (agnt_v) begin aq[aq_wr[CW-1:0]] <= agnt; aq_wr <= (aq_wr == (CW+1)'(C - 1)) ? '0 : aq_wr + 1'b1; end
+      if (m_pop) mq_rd <= (mq_rd == (CW+1)'(C - 1)) ? '0 : mq_rd + 1'b1;
+      if (a_pop) aq_rd <= (aq_rd == (CW+1)'(C - 1)) ? '0 : aq_rd + 1'b1;
+    end
+  logic [C-1:0] m_ref, a_ref;
+  assign m_ref = C'(1) << mq[mq_rd[CW-1:0]];
+  assign a_ref = C'(1) << aq[aq_rd[CW-1:0]];
+  a_owner_q: assert property (@(posedge clk_i) disable iff (!rstn_i)
+      $onehot(mo_n) && $onehot(ao_n) && (!m_pop || mo[0] == m_ref) && (!a_pop || ao[0] == a_ref) && !mo_n[0] == $onehot(mo[0])
+      && !ao_n[0] == $onehot(ao[0]))
+    else $error("gpnae_tail: a_owner_q: owner queue head %h / %h against the FIFO's %h / %h (counts %h / %h)", mo[0], ao[0], m_ref, a_ref,
+                mo_n, ao_n);
 `endif
 endmodule
