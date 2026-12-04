@@ -84,12 +84,12 @@ module gpnae_tail
   // register is that set whenever one is read (gpnae's tier_q -> its set -> coef[j] / deg / newton -> aa, st was LN_TAIL's 0.97 ns).
   tail_t set_q;
 
-  // E = P 2^-n by an exponent subtract: 0 where that leaves the normal range.
+  // E = P 2^-n by an exponent subtract: 0 where that leaves the normal range. The range test is an 8-bit compare beside the 8-bit
+  // subtract, not the sign and zero of a 10-bit difference (that ripple adder and its zero detect into the 32-bit select were LN_TAIL's
+  // n -> e, the bf16 top's 0.996 ns at 398414f); for 8-bit operands the two are the same function.
   /* verilator lint_off UNUSEDSIGNAL */
   function automatic logic [31:0] scale(input logic [31:0] p, input logic [7:0] nn);  // P > 0: its sign is not read
-    logic signed [9:0] ep;
-    ep = 10'(p[30:23]) - 10'(nn);
-    return (ep <= 10'sd0) ? 32'd0 : {1'b0, ep[7:0], p[22:0]};
+    return (p[30:23] <= nn) ? 32'd0 : {1'b0, 8'(p[30:23] - nn), p[22:0]};
   endfunction
   /* verilator lint_on UNUSEDSIGNAL */
 
