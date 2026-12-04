@@ -184,6 +184,7 @@ module TB_gpnae #(parameter int FAULT = 0, parameter int OUT_CAP = 64);  // OUT_
       .in(lin),
       .out(lout),
       .control_word_i(control_word_i),
+      .flush_i       (1'b1),  // one set per group (no SET_WORDS)
       .tier_i(tier),
       .par_i(lane_par),
       .coef_wr_i(cwr),

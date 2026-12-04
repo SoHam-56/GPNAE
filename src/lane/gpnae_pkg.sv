@@ -83,4 +83,17 @@ package gpnae_pkg;
     return r;
   endfunction
   /* verilator lint_restore */
+
+  // Sets one barrel group runs (gpnae's set mode): a round is at least LOOP + 1 slots (barrel_mac's MIN_PER), so ceil((LOOP + 1) / n) sets
+  // of n words fill it; never more than K / n (a group) or the FIFO's sets. 1 where a set fills a group (n >= K) or no set size is given.
+  // SIENNA derives its activation banks from it too. Plain arithmetic only (DC rejects a function call inside a constant function).
+  function automatic int lane_join(input int set_words, input int k, input int fifo_words, input int loop);
+    int j;
+    if (set_words <= 0 || set_words >= k) return 1;
+    j = (loop + set_words) / set_words;  // ceil((loop + 1) / set_words)
+    if (j > k / set_words) j = k / set_words;
+    if (j > fifo_words / set_words) j = fifo_words / set_words;
+    if (j < 1) j = 1;
+    return j;
+  endfunction
 endpackage

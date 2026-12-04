@@ -18,7 +18,12 @@ module gpnae
     parameter int K             = 32,  // elements per barrel group: at least the Horner loop + 1 (barrel_mac's MIN_PER, 18 in fp32)
     parameter int TAIL_CONTEXTS = 8,   // bf16: elements the fp32 tail works on at once
     parameter int OUT_MAX       = 64,  // the most output credits the downstream consumer may advertise
-    parameter int OUT_CRW       = 1    // out.credit width
+    parameter int OUT_CRW       = 1,   // out.credit width
+    // Set mode (0 < SET_WORDS <= K, lane_link): the producer puts sets of SET_WORDS words, the last flagged, and one group runs up to
+    // K / SET_WORDS whole sets; it starts with SET_JOIN of them (lane_join: enough to fill the barrel's round), or fewer on flush_i. The
+    // producer gives a group's sets one function, tier and parameter word (taken at the group's start). 0: groups as before.
+    parameter int SET_WORDS     = 0,
+    parameter int SET_JOIN      = gpnae_pkg::lane_join(SET_WORDS, K, 1 << ADDR_LINES, sienna_fmt_pkg::HORNER_STEP_LATENCY)
 ) (
     input logic clk_i,
     input logic rstn_i,
@@ -27,8 +32,10 @@ module gpnae
     credit_link_if.producer out,  // one result per put; a group starts only with K output credits
 
     input logic [CONTROL_WIDTH-1:0] control_word_i,
+    input logic                     flush_i,  // set mode: start a group with the sets queued, fewer than lane_join's (tie high otherwise)
     input logic [              1:0] tier_i,  // 0, 1 or 2; held with control_word_i
-    input sienna_fmt_pkg::lane_params_t par_i,  // int8: the input rescale and SELU's output requantize; floats: a 1-bit dummy
+    input sienna_fmt_pkg::lane_params_t par_i,  // int8: the input rescale and SELU's output requantize; floats: a 1-bit dummy; taken with
+                                                // control_word_i as a group starts
 
     // The coefficient memory's load path: a 32-bit word per cycle at gpnae_pkg's word address, taken only while idle_o.
     input logic                   coef_wr_i,
@@ -74,8 +81,11 @@ module gpnae
   logic fifo_pop, last_pend, grp_go, out_ok, res_put;
   logic [DATA_WIDTH-1:0] res_data;
   logic [$clog2(OUT_MAX + 1)-1:0] out_cnt;  // output credits held, from lane_link
-  // The group's function and tier, taken as it starts.
+  // The group's function, tier and parameters, taken as it starts.
   logic [1:0] fn_q, tier_q;
+  sienna_fmt_pkg::lane_params_t par_q;  // par_i at the group's start: the producer may move on to the next set's while this group runs
+  logic [ADDR_LINES:0] grp_words;  // set mode: the group's words, whole sets
+  localparam bit SET_MODE = (SET_WORDS > 0) && (SET_WORDS <= K);
   logic       byp_q, relu_q;
   logic [1:0] fn_c;
   logic       byp_c, relu_c;
@@ -188,7 +198,9 @@ module gpnae
       .ADDR_LINES(ADDR_LINES),
       .K         (K),
       .OUT_MAX   (OUT_MAX),
-      .OUT_CRW   (OUT_CRW)
+      .OUT_CRW   (OUT_CRW),
+      .SET_WORDS (SET_MODE ? SET_WORDS : 0),
+      .JOIN      (SET_MODE ? SET_JOIN : 1)
   ) link (
       .clk_i       (clk_i),
       .rstn_i      (rstn_i),
@@ -198,6 +210,7 @@ module gpnae
       .fifo_count_i(fifo_count),
       .idle_i      (gstate == G_IDLE),
       .next_i      (gstate == G_NEXT),
+      .flush_i     (flush_i),
       .res_put_i   (res_put),
       .res_data_i  (res_data),
       .cap_i       (gstate == G_CAP && cap_v[CAP_LAG-1]),
@@ -205,6 +218,7 @@ module gpnae
       .grp_go_o    (grp_go),
       .out_ok_o    (out_ok),
       .last_pend_o (last_pend),
+      .grp_words_o (grp_words),
       .out_cnt_o   (out_cnt)
   );
 
@@ -229,7 +243,7 @@ module gpnae
 
   // ── input stage: every non-bypass element as it is captured ──
   gpnae_act_in #(.IW(SW)) ACTIN (.clk_i(clk_i), .rstn_i(rstn_i), .valid_i(cap_now && !byp_q), .idx_i(ld_idx[SW-1:0]), .word_i(fifo_data_o),
-                                 .fn_i(fn_q), .desc_i(desc), .par_i(par_i), .valid_o(ai_v), .idx_o(ai_idx), .op_o(ai_op), .base_o(ai_base),
+                                 .fn_i(fn_q), .desc_i(desc), .par_i(par_q), .valid_o(ai_v), .idx_o(ai_idx), .op_o(ai_op), .base_o(ai_base),
                                  .deg_o(ai_deg), .frac_o(ai_frac), .kind_o(ai_kind), .neg_o(ai_neg), .n_o(ai_n), .under_o(ai_under),
                                  .aux_o(ai_aux));
 
@@ -289,7 +303,7 @@ module gpnae
   assign post_pass2 = EXP_PASS && (gstate == G_POST2) && (q_kind == K_EXP);
   gpnae_post #(.IW(SW), .K(K)) POSTS (.clk_i(clk_i), .rstn_i(rstn_i), .issue_i(post_issue), .pass2_i(post_pass2), .idx_i(pi),
                                       .kind_i(q_kind), .neg_i(q_neg), .fn_i(fn_q), .x_i(q_in), .aux_i(q_aux),
-                                      .p_i(q_pol), .e_i(q_e), .par_i(par_i), .byp_x_i(fifo_data_o),
+                                      .p_i(q_pol), .e_i(q_e), .par_i(par_q), .byp_x_i(fifo_data_o),
                                       .byp_next_i(fifo_next),
                                       .byp_relu_i(relu_q), .byp_y_o(byp_y), .a_v_o(pa_v), .a_idx_o(pa_idx), .a_data_o(pa_data),
                                       .b_v_o(pb_v), .b_idx_o(pb_idx), .b_data_o(pb_data), .c_v_o(pc_v), .c_idx_o(pc_idx), .c_data_o(pc_data));
@@ -529,6 +543,7 @@ module gpnae
       has_exp    <= 1'b0;
       fn_q       <= '0;
       tier_q     <= '0;
+      par_q      <= '0;
       byp_q      <= 1'b0;
       relu_q     <= 1'b0;
     end else begin
@@ -557,11 +572,12 @@ module gpnae
           ld_idx  <= '0;
           pop_idx <= '0;
           if (grp_go) begin
-            // The FIFO reports its own occupancy, so the whole group is popped back to back.
-            grp_n    <= (fifo_count > K[ADDR_LINES:0]) ? K[SW:0] : fifo_count[SW:0];
-            grp_last <= ((fifo_count > K[ADDR_LINES:0]) ? K[SW:0] : fifo_count[SW:0]) - 1'b1;
+            // The FIFO reports its own occupancy, so the whole group is popped back to back; in set mode it takes whole sets.
+            grp_n    <= SET_MODE ? grp_words[SW:0] : (fifo_count > K[ADDR_LINES:0]) ? K[SW:0] : fifo_count[SW:0];
+            grp_last <= (SET_MODE ? grp_words[SW:0] : (fifo_count > K[ADDR_LINES:0]) ? K[SW:0] : fifo_count[SW:0]) - 1'b1;
             fn_q   <= fn_c;
             tier_q <= tier_i;
+            par_q  <= par_i;
             byp_q  <= byp_c;
             relu_q <= relu_c;
             gstate <= G_CAP;
@@ -679,12 +695,13 @@ module gpnae
           ld_idx  <= '0;
           pop_idx <= '0;
           cap_v   <= '0;
-          grp_n   <= (fifo_count > K[ADDR_LINES:0]) ? K[SW:0] : fifo_count[SW:0];
-          grp_last <= ((fifo_count > K[ADDR_LINES:0]) ? K[SW:0] : fifo_count[SW:0]) - 1'b1;
-          if (fifo_count == '0) gstate <= G_IDLE;
+          grp_n   <= SET_MODE ? grp_words[SW:0] : (fifo_count > K[ADDR_LINES:0]) ? K[SW:0] : fifo_count[SW:0];
+          grp_last <= (SET_MODE ? grp_words[SW:0] : (fifo_count > K[ADDR_LINES:0]) ? K[SW:0] : fifo_count[SW:0]) - 1'b1;
+          if (SET_MODE ? !grp_go : (fifo_count == '0)) gstate <= G_IDLE;  // set mode: G_IDLE starts a group alike
           else if (grp_go) begin
             fn_q   <= fn_c;
             tier_q <= tier_i;
+            par_q  <= par_i;
             byp_q  <= byp_c;
             relu_q <= relu_c;
             gstate <= G_CAP;

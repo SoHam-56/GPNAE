@@ -32,6 +32,6 @@ module gpnae_lint_top
   assign out_put_o    = out_l.put;
   assign out_data_o   = out_l.data;
   assign out_l.credit = out_credit_i;
-  gpnae lane (.clk_i(clk_i), .rstn_i(rstn_i), .in(in_l), .out(out_l), .control_word_i(control_word_i), .tier_i(tier_i), .par_i(par_i),
+  gpnae lane (.clk_i(clk_i), .rstn_i(rstn_i), .in(in_l), .out(out_l), .control_word_i(control_word_i), .flush_i(1'b1), .tier_i(tier_i), .par_i(par_i),
               .coef_wr_i(coef_wr_i), .coef_addr_i(coef_addr_i), .coef_data_i(coef_data_i), .idle_o(idle_o));
 endmodule
