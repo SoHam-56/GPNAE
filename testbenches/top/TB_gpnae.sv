@@ -184,6 +184,7 @@ module TB_gpnae #(parameter int FAULT = 0, parameter int OUT_CAP = 64);  // OUT_
       .in(lin),
       .out(lout),
       .control_word_i(control_word_i),
+      .flush_i       (1'b1),  // one set per group (no SET_WORDS)
       .tier_i(tier),
       .par_i(lane_par),
       .coef_wr_i(cwr),
@@ -265,7 +266,8 @@ module TB_gpnae #(parameter int FAULT = 0, parameter int OUT_CAP = 64);  // OUT_
       coef_check("reset", 1'b0);  // the reset default, read a cycle after reset ends
       if (do_load) begin
         load_image();
-        coef_check("load", 1'b1);  // read after the last write's edge
+        tick();  // the memory decodes a write into registered enables, so it lands a cycle after its edge
+        coef_check("load", 1'b1);  // read after the last write has landed
       end
     end
   endtask
@@ -357,6 +359,7 @@ module TB_gpnae #(parameter int FAULT = 0, parameter int OUT_CAP = 64);  // OUT_
             tick();
           end
           cwr = 1'b0;
+          tick();  // a write that got through would land a cycle after its edge
           coef_check("refused writes", do_load);  // every write refused: the memory is still the image
         end
 

@@ -4,7 +4,9 @@
 // the rest as data), and in builds with the float tail its fp32 sets. Reset loads the build-time default below, the format's, fitted by
 // fit_poly_coeffs.py. A write takes 32 bits at a 9-bit word address (gpnae_pkg's map); the barrel MAC reads one word a cycle over two
 // registered stages (COEF_READ_LATENCY: the row within each bank, then the bank; one 128:1 mux of a word was the float lanes' worst
-// path); the descriptors and tail set of the selected tier are combinational.
+// path); the descriptors and tail set of the selected tier are combinational. A write lands a cycle after it is presented: its address
+// is decoded into registered one-hot enables first (waddr -> every word's and field's compare -> their enables was LN_COEF, 130838
+// failing endpoints and 0.925 ns in the bf16 top at ee4faf2).
 module gpnae_coef_mem
   import gpnae_pkg::*;
 (
@@ -50,6 +52,14 @@ module gpnae_coef_mem
   logic [ BK_W-1:0] r1_bank;
   // The selected tier.
   logic [1:0] tsel;
+  // The write, decoded and registered: one enable per word and per descriptor field, the tail's, and the data.
+  localparam int N_DESC_F = NUM_TIERS * NUM_DESC * DESC_STRIDE;
+  logic [COEF_WORDS-1:0] we_word;
+  logic [N_DESC_F-1:0]   we_field;
+  logic                  we_tail;
+  logic [1:0]            we_t;
+  logic [2:0]            we_tj;
+  logic [31:0]           wd_q;
 
   if ($bits(DEF_WORDS) != COEF_WORDS * ACT_W || $bits(DEF_FIELDS) != N_FIELDS * 32) begin : G_BAD_DEFAULT
     $fatal(1, "gpnae_coef_mem: the default tables are %0d and %0d bits, the layout needs %0d and %0d", $bits(DEF_WORDS), $bits(DEF_FIELDS),
@@ -73,6 +83,22 @@ module gpnae_coef_mem
   assign w_t    = 2'((int'(waddr_i) - A_TAIL) / TAIL_STRIDE);
   assign w_tj   = 3'((int'(waddr_i) - A_TAIL) % TAIL_STRIDE);
 
+  always_ff @(posedge clk_i or negedge rstn_i)
+    if (!rstn_i) {we_word, we_field, we_tail} <= '0;
+    else begin
+      /* verilator lint_off UNUSEDLOOP */
+      for (int i = 0; i < COEF_WORDS; i++) we_word[i] <= w_coef && (waddr_i[COEF_ADDR_W-1:0] == COEF_ADDR_W'(i));
+      /* verilator lint_on UNUSEDLOOP */
+      // Each descriptor field matches its own address (waddr - A_DESC, then its decode, was bf16's 1.17 ns path into the bounds).
+      for (int f = 0; f < N_DESC_F; f++) we_field[f] <= wr_i && (waddr_i == LOAD_ADDR_W'(A_DESC + f));
+      we_tail <= w_tail;
+    end
+  always_ff @(posedge clk_i) begin  // no reset: read only with the enables
+    wd_q  <= wdata_i;
+    we_t  <= w_t;
+    we_tj <= w_tj;
+  end
+
   always_ff @(posedge clk_i or negedge rstn_i) begin
     if (!rstn_i) begin
       /* verilator lint_off UNUSEDLOOP */
@@ -80,12 +106,13 @@ module gpnae_coef_mem
       for (int t = 0; t < NUM_TIERS; t++) for (int d = 0; d < NUM_DESC; d++) desc[t][d] <= def_desc(t, d);
       /* verilator lint_on UNUSEDLOOP */
     end else begin
-      if (w_coef) words[waddr_i[COEF_ADDR_W-1:0]] <= wdata_i[ACT_W-1:0];
-      // Each descriptor field matches its own address (waddr - A_DESC, then its decode, was bf16's 1.17 ns path into the bounds).
+      /* verilator lint_off UNUSEDLOOP */
+      for (int i = 0; i < COEF_WORDS; i++) if (we_word[i]) words[i] <= wd_q[ACT_W-1:0];
+      /* verilator lint_on UNUSEDLOOP */
       for (int t = 0; t < NUM_TIERS; t++)
         for (int d = 0; d < NUM_DESC; d++)
           for (int j = 0; j < DESC_STRIDE; j++)
-            if (wr_i && waddr_i == LOAD_ADDR_W'(A_DESC + (t * NUM_DESC + d) * DESC_STRIDE + j)) desc[t][d] <= desc_field(desc[t][d], j, wdata_i);
+            if (we_field[(t * NUM_DESC + d) * DESC_STRIDE + j]) desc[t][d] <= desc_field(desc[t][d], j, wd_q);
     end
   end
 
@@ -106,13 +133,13 @@ module gpnae_coef_mem
     tail_t tail[NUM_TIERS];
     always_ff @(posedge clk_i or negedge rstn_i)
       if (!rstn_i) for (int t = 0; t < NUM_TIERS; t++) tail[t] <= def_tail(t);
-      else if (w_tail) tail[w_t] <= tail_field(tail[w_t], int'(w_tj), wdata_i);
+      else if (we_tail) tail[we_t] <= tail_field(tail[we_t], int'(we_tj), wd_q);
     assign tail_o = tail[tsel];
   end else begin : G_NO_TAIL
     assign tail_o = '0;
     /* verilator lint_off UNUSEDSIGNAL */
     logic unused_tail;
-    assign unused_tail = w_tail ^ ^w_t ^ ^w_tj;
+    assign unused_tail = we_tail ^ ^we_t ^ ^we_tj;
     /* verilator lint_on UNUSEDSIGNAL */
   end
 endmodule

@@ -6,7 +6,12 @@ module lane_link #(
     parameter int ADDR_LINES = 5,
     parameter int K          = 32,
     parameter int OUT_MAX    = 64,  // the most output credits the downstream consumer may advertise
-    parameter int OUT_CRW    = 1    // out.credit width
+    parameter int OUT_CRW    = 1,   // out.credit width
+    // Set mode (0 < SET_WORDS <= K): every set puts SET_WORDS words, its last one flagged, and a group takes whole queued sets, up to
+    // K / SET_WORDS of them, so one barrel group may run several sets and never part of one; it starts once JOIN sets are queued, or with
+    // one when flush_i asks. SET_WORDS 0 (or > K): a group starts on a set's last put and takes what is queued, as before.
+    parameter int SET_WORDS  = 0,
+    parameter int JOIN       = 1
 ) (
     input logic clk_i,
     input logic rstn_i,
@@ -18,6 +23,7 @@ module lane_link #(
     input  logic [           ADDR_LINES:0] fifo_count_i,
     input  logic                           idle_i,        // the lane is in G_IDLE
     input  logic                           next_i,        // the lane is in G_NEXT
+    input  logic                           flush_i,       // set mode: no further set is coming soon, start with what is queued
     input  logic                           res_put_i,     // a result this cycle
     input  logic [         DATA_WIDTH-1:0] res_data_i,
     input  logic                           cap_i,         // a word is captured from the FIFO this cycle
@@ -25,6 +31,7 @@ module lane_link #(
     output logic                           grp_go_o,      // start a group this cycle
     output logic                           out_ok_o,      // K output credits held, past this cycle's put
     output logic                           last_pend_o,   // a last put waits for its group to start
+    output logic [           ADDR_LINES:0] grp_words_o,   // set mode: the words the group starting now takes (whole sets)
     output logic [$clog2(OUT_MAX + 1)-1:0] out_cnt_o
 );
   localparam int OCW = $clog2(OUT_MAX + 1);
@@ -57,20 +64,39 @@ module lane_link #(
   assign out.put   = res_put_i;
   assign out.data  = res_data_i;
 
-  // A set waits in the FIFO for its last put; G_NEXT then takes whatever is queued.
-  assign grp_go_o = (fifo_count_i != '0) && out_ok_o && ((idle_i && last_pend) || next_i);
+  localparam bit SET_MODE = (SET_WORDS > 0) && (SET_WORDS <= K);
+  localparam int MAXS = SET_MODE ? K / SET_WORDS : 1;  // the most whole sets a group holds
+  logic [ADDR_LINES:0] sets_q;  // set mode: whole sets in the FIFO whose group has not started
+  logic [ADDR_LINES:0] take;  // set mode: the sets the group starting now takes
+  assign take = (int'(sets_q) > MAXS) ? (ADDR_LINES + 1)'(MAXS) : sets_q;
+  if (SET_MODE) begin : G_SETS
+    if (JOIN < 1 || JOIN > MAXS || JOIN * SET_WORDS > (1 << ADDR_LINES)) begin : G_BAD_JOIN
+      $fatal(1, "lane_link: JOIN %0d sets of %0d words must be 1 to %0d and fit the %0d-word FIFO", JOIN, SET_WORDS, MAXS, 1 << ADDR_LINES);
+    end
+    // JOIN sets fill the barrel's round; fewer when the producer says none is coming. Idle and G_NEXT start alike.
+    assign grp_go_o    = out_ok_o && (idle_i || next_i) && ((int'(sets_q) >= JOIN) || (flush_i && sets_q != '0));
+    assign grp_words_o = (ADDR_LINES + 1)'(int'(take) * SET_WORDS);
+  end else begin : G_LEGACY
+    // A set waits in the FIFO for its last put; G_NEXT then takes whatever is queued.
+    assign grp_go_o    = (fifo_count_i != '0) && out_ok_o && ((idle_i && last_pend) || next_i);
+    assign grp_words_o = '0;
+    logic unused_set;  // the set-mode inputs and state, read only there
+    assign unused_set = flush_i ^ (^take);
+  end
 
   always_ff @(posedge clk_i or negedge rstn_i) begin
     if (!rstn_i) begin
       in_owed   <= (ADDR_LINES + 1)'(1 << ADDR_LINES);
       in_cr     <= 1'b0;
       last_pend <= 1'b0;
+      sets_q    <= '0;
     end else begin
       in_owed   <= in_owed + (ADDR_LINES + 1)'(fifo_pop_i) - (ADDR_LINES + 1)'(in_owed != '0);
       in_cr     <= in_owed != '0;
       // A last put sets it, a group start clears it; the start counts the FIFO before a put in the same cycle.
       if (in.put && in.data[DATA_WIDTH]) last_pend <= 1'b1;
       else if (grp_go_o) last_pend <= 1'b0;
+      if (SET_MODE) sets_q <= sets_q + (ADDR_LINES + 1)'(in.put && in.data[DATA_WIDTH]) - (grp_go_o ? take : '0);
     end
   end
 
@@ -78,6 +104,20 @@ module lane_link #(
   // A put needs a free slot: with 32 words held no credit can be outstanding.
   a_in_room: assert property (@(posedge clk_i) disable iff (!rstn_i) in.put |-> int'(fifo_count_i) < (1 << ADDR_LINES))
     else $error("lane_link: a_in_room: put into a full input FIFO");
+  // Set mode: every set is SET_WORDS puts, its last one flagged, so a group of whole sets never splits one.
+  if (SET_MODE) begin : G_SET_CHK
+    int words_in;  // puts since the last flagged one
+    always @(posedge clk_i)
+      if (!rstn_i) words_in = 0;
+      else if (in.put) begin
+        words_in++;
+        a_set_words: assert (in.data[DATA_WIDTH] == (words_in == SET_WORDS))
+        else $error("lane_link: a_set_words: put %0d of a set flagged last %0b; sets are %0d words", words_in, in.data[DATA_WIDTH], SET_WORDS);
+        if (in.data[DATA_WIDTH]) words_in = 0;
+      end
+    a_set_queued: assert property (@(posedge clk_i) disable iff (!rstn_i) int'(sets_q) * SET_WORDS <= int'(fifo_count_i))
+      else $error("lane_link: a_set_queued: %0d whole sets counted, %0d words in the FIFO", sets_q, fifo_count_i);
+  end
   // Every captured word is the oldest one put and not yet captured: no reorder, loss or overwrite in the FIFO.
   logic [DATA_WIDTH-1:0] in_shadow[$];
   always @(posedge clk_i)

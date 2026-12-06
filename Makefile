@@ -145,11 +145,13 @@ endif
 
 LINT_TOPS = fixedPointMultiplyAdd gpnae_horner barrel_mac gpnae_exp_split gpnae_coef_mem gpnae_act_in gpnae_post gpnae
 # make lint SIM=vcs: VCS's +lint=all of each top, with and without SYNTHESIS (ArithmeticLibrary's scripts/vcs_lint.py; reported until vcs_lint_baseline.txt holds it)
+# gpnae is linted through testbenches/lint/gpnae_lint_top.sv: VCS rejects a top whose interface ports are unconnected (Error-[SV-UIP])
 lint:
 ifeq ($(SIM),vcs)
 	@rc=0; for t in $(LINT_TOPS) $(if $(filter bf16,$(FMT)),gpnae_tail); do \
-	  $(call vcs_lint,$$t $(FMT),$$t,$(DESIGN_FILES),+define+SYNTHESIS $(FMT_DEF)) || rc=1; \
-	  $(call vcs_lint,$$t $(FMT) sim,$$t,$(DESIGN_FILES),$(FMT_DEF)) || rc=1; done; exit $$rc
+	  top=$$t; ex=; if [ $$t = gpnae ]; then top=gpnae_lint_top; ex=$(TB_DIR)/lint/gpnae_lint_top.sv; fi; \
+	  $(call vcs_lint,$$t $(FMT),$$top,$(DESIGN_FILES) $$ex,+define+SYNTHESIS $(FMT_DEF)) || rc=1; \
+	  $(call vcs_lint,$$t $(FMT) sim,$$top,$(DESIGN_FILES) $$ex,$(FMT_DEF)) || rc=1; done; exit $$rc
 else
 	@for t in $(LINT_TOPS) $(if $(filter bf16,$(FMT)),gpnae_tail); do \
 	  bash $(ARIL)/scripts/lint.sh "lint $$t $(FMT)" -Wall -Wno-fatal -DSYNTHESIS $(FMT_DEF) --top-module $$t $(PRJ_DIR)/scripts/lint_waivers.vlt $(DESIGN_FILES) || exit 1; \
