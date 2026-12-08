@@ -263,7 +263,8 @@ module TB_gpnae #(parameter int FAULT = 0, parameter int OUT_CAP = 64);  // OUT_
       @(negedge clk);
       rstn_i = 1;  // released between edges, so the first credits are seen with the assertions enabled
       tick();
-      coef_check("reset", 1'b0);  // the reset default, read a cycle after reset ends
+      while (!dut.COEF.ready_o) tick();  // the words reload the default a cycle each after reset
+      coef_check("reset", 1'b0);  // the reset default, read once it is loaded
       if (do_load) begin
         load_image();
         tick();  // the memory decodes a write into registered enables, so it lands a cycle after its edge

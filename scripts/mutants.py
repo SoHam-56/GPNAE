@@ -51,8 +51,8 @@ MUTANTS = (
      "LOAD int8: FAIL"),
     ("tier_ignored", "src/lane/gpnae.sv", "            tier_q <= tier_i;", "            tier_q <= 2'd0;", "bf16", "protocol", "PROTOCOL bf16: FAIL"),
     # the coefficient-image check: a reset default bit flipped in the memory, and one word of the host's load file corrupted after packing
-    ("coef_reset_bit_flips", "src/memory/gpnae_coef_mem.sv", "      for (int i = 0; i < COEF_WORDS; i++) words[i] <= DEF_WORDS[i*ACT_W+:ACT_W];",
-     "      for (int i = 0; i < COEF_WORDS; i++) words[i] <= DEF_WORDS[i*ACT_W+:ACT_W] ^ ACT_W'(i == 7);", "bf16", "protocol",
+    ("coef_reset_bit_flips", "src/memory/gpnae_coef_mem.sv", "  assign mw_data = rl_busy ? DEF_WORDS[int'(rl_idx)*ACT_W+:ACT_W] : wd_q[ACT_W-1:0];",
+     "  assign mw_data = rl_busy ? DEF_WORDS[int'(rl_idx)*ACT_W+:ACT_W] ^ ACT_W'(int'(rl_idx) == 7) : wd_q[ACT_W-1:0];", "bf16", "protocol",
      "COEF IMAGE reset: word 7 (load address 7)"),
     ("coef_load_word_corrupted", "regression.py", "for a, d in mem.writes()) + \"fff00000000\\n\")",
      "for a, d in [(a, d ^ (a == 5)) for a, d in mem.writes()]) + \"fff00000000\\n\")",

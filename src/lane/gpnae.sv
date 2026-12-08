@@ -95,6 +95,7 @@ module gpnae
   logic [COEF_ADDR_W-1:0] coef_raddr;
   logic [ACT_W-1:0] coef_rdata;
   logic             lane_idle, coef_we;  // a write lands only while the lane holds no element
+  logic             coef_rdy;  // the coefficient memory holds its reset default (gpnae_coef_mem's reload is done)
   logic                   coef_we_q;
   logic [LOAD_ADDR_W-1:0] coef_addr_q;
   logic [31:0]            coef_data_q;
@@ -208,7 +209,7 @@ module gpnae
       .out         (out),
       .fifo_pop_i  (fifo_pop),
       .fifo_count_i(fifo_count),
-      .idle_i      (gstate == G_IDLE),
+      .idle_i      (gstate == G_IDLE && coef_rdy),  // no group before the reset default is loaded
       .next_i      (gstate == G_NEXT),
       .flush_i     (flush_i),
       .res_put_i   (res_put),
@@ -237,7 +238,7 @@ module gpnae
     coef_data_q <= coef_data_i;
   end
   gpnae_coef_mem COEF (.clk_i(clk_i), .rstn_i(rstn_i), .wr_i(coef_we_q), .waddr_i(coef_addr_q), .wdata_i(coef_data_q), .raddr_i(coef_raddr),
-                       .rdata_o(coef_rdata), .tier_i(tier_q), .desc_o(desc), .tail_o(tset));
+                       .rdata_o(coef_rdata), .tier_i(tier_q), .desc_o(desc), .tail_o(tset), .ready_o(coef_rdy));
 
   assign cap_now = (gstate == G_CAP) && cap_v[CAP_LAG-1];
 
@@ -737,7 +738,8 @@ module gpnae
   end
 
   // The load interlock: a group in flight reads the memory every cycle, so a write lands only while the lane holds no element.
-  assign lane_idle = (gstate == G_IDLE) && (fifo_count == '0) && !tail_busy && !tq_v;  // tq1_v only with tq_v
+  assign lane_idle = (gstate == G_IDLE) && (fifo_count == '0) && !tail_busy && !tq_v && coef_rdy;  // tq1_v only with tq_v; no write
+  // reaches the memory while its reset reload runs
   assign coef_we   = coef_wr_i && lane_idle;  // decided now, written at the next edge
   assign idle_o    = lane_idle;
 
