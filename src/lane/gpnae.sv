@@ -27,7 +27,8 @@ module gpnae
     // producer gives a group's sets one function, tier and parameter word (taken at the group's start). 0: groups as before.
     parameter int SET_WORDS     = 0,
     parameter int SET_JOIN      = gpnae_pkg::lane_join(SET_WORDS, K, 1 << ADDR_LINES, sienna_fmt_pkg::HORNER_STEP_LATENCY),
-    parameter bit EARLY_START   = 1'b0  // lane_link: a group may start with K words waiting, before the set's last word
+    parameter bit EARLY_START   = 1'b0,  // lane_link: a group may start with K words waiting, before the set's last word
+    parameter int SET_MAX       = 0  // set mode: the most sets a group takes (lane_link MAX_SETS; 0: as many as fit)
 ) (
     input logic clk_i,
     input logic rstn_i,
@@ -216,7 +217,8 @@ module gpnae
       .SET_WORDS (SET_MODE ? SET_WORDS : 0),
       .JOIN      (SET_MODE ? SET_JOIN : 1),
       .EARLY_START(EARLY_START),
-      .GO_NEEDS_OUT(1'b0)  // the back holds a group's emit until K credits are there
+      .GO_NEEDS_OUT(1'b0),  // the back holds a group's emit until K credits are there
+      .MAX_SETS  (SET_MODE ? SET_MAX : 0)
   ) link (
       .clk_i       (clk_i),
       .rstn_i      (rstn_i),

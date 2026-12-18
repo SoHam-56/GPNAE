@@ -17,7 +17,10 @@ module lane_link #(
     parameter bit EARLY_START = 1'b0,
     // 1: a group starts only with K output credits, so nothing waits on the consumer mid-group; 0: the lane checks its credits itself
     // before it emits a group (gpnae with its stages overlapped, #3a-2: groups start while the one before has not put its results)
-    parameter bit GO_NEEDS_OUT = 1'b1
+    parameter bit GO_NEEDS_OUT = 1'b1,
+    // Set mode: the most sets a group takes (0: as many as fit, K / SET_WORDS). A producer whose sets each hold a buffer until the group's
+    // results are out caps it (sienna_pipe: JOIN), so the next groups' sets find buffers while one runs (no refill wait, C13).
+    parameter int MAX_SETS = 0
 ) (
     input logic clk_i,
     input logic rstn_i,
@@ -76,7 +79,7 @@ module lane_link #(
   assign out.data  = res_data_i;
 
   localparam bit SET_MODE = (SET_WORDS > 0) && (SET_WORDS <= K);
-  localparam int MAXS = SET_MODE ? K / SET_WORDS : 1;  // the most whole sets a group holds
+  localparam int MAXS = !SET_MODE ? 1 : (MAX_SETS > 0 && MAX_SETS < K / SET_WORDS) ? MAX_SETS : K / SET_WORDS;  // the most whole sets a group holds
   logic [ADDR_LINES:0] sets_q;  // set mode: whole sets in the FIFO whose group has not started
   logic [ADDR_LINES:0] take;  // set mode: the sets the group starting now takes
   assign take = (int'(sets_q) > MAXS) ? (ADDR_LINES + 1)'(MAXS) : sets_q;
