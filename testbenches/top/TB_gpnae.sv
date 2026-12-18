@@ -172,6 +172,14 @@ module TB_gpnae #(parameter int FAULT = 0, parameter int OUT_CAP = 64, parameter
 
   integer total_checked, total_exact, total_failed, total_missing;
 
+  gpnae_pkg::desc_t no_dtab[gpnae_pkg::NUM_TIERS][gpnae_pkg::NUM_DESC];
+  gpnae_pkg::tail_t no_ttab[gpnae_pkg::NUM_TIERS];
+  always_comb begin
+    for (int t = 0; t < gpnae_pkg::NUM_TIERS; t++) begin
+      for (int d = 0; d < gpnae_pkg::NUM_DESC; d++) no_dtab[t][d] = '0;
+      no_ttab[t] = '0;
+    end
+  end
   gpnae #(
       .ADDR_LINES(ADDR_LINES),
       .CONTROL_WIDTH(CONTROL_WIDTH),
@@ -191,7 +199,9 @@ module TB_gpnae #(parameter int FAULT = 0, parameter int OUT_CAP = 64, parameter
       .coef_wr_i(cwr),
       .coef_addr_i(caddr),
       .coef_data_i(cdata),
-      .idle_o(lane_idle)
+      .idle_o(lane_idle),
+      .desc_tab_i(no_dtab),  // the lane's own table (DESC_EXT 0): tied off, as xsim elaborates no open unpacked-array input
+      .tail_tab_i(no_ttab)
   );
 
   always #5 clk = ~clk;
