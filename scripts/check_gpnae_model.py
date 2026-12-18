@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """gpnae_model's own checks, no simulator: the reset default (gpnae_coef_default.json) passes every tier's tolerance in the model and
-equals gpnae_coef_mem.sv's literal tables (fit_poly_coeffs.py --check); the load path's decode round-trips every field; the exp split is
+equals gpnae_coef_def_pkg.sv's literal tables (fit_poly_coeffs.py --check); the load path's decode round-trips every field; the exp split is
 floor and fraction exactly; a slot's Horner result does not depend on its group's degree; fxp_mac at frac 0 is ipu.fx_mac."""
 import os
 import subprocess

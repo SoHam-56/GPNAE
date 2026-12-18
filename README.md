@@ -131,7 +131,7 @@ The format comes from the build's define, not a parameter. `scripts/gpnae_model.
 The coefficients are data, but the functions are not: each tier has one descriptor per function (SELU, sigmoid for x ≥ 0 and x < 0, tanh), fixed in `src/lane/gpnae_pkg.sv`, and `control_word_i` selects among them. A new function therefore needs:
 1. a descriptor slot and a control code in `gpnae_pkg.sv` and the lane's function decode;
 2. its true function in `scripts/gpnae_model.py`, which every gate compares against;
-3. its pieces in `scripts/fit_poly_coeffs.py`, which fits every tier and writes the reset image (`scripts/gpnae_coef_default.json` and `src/memory/gpnae_coef_mem.sv`);
+3. its pieces in `scripts/fit_poly_coeffs.py`, which fits every tier and writes the reset image (`scripts/gpnae_coef_default.json` and `src/memory/gpnae_coef_def_pkg.sv`);
 4. its points in `regression.py`, gated like the others.
 
 Changing an existing function's accuracy or speed needs only steps 3 and 4: refit, and the regression checks the new image.

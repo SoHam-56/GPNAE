@@ -767,7 +767,7 @@ HELD_FORMATS = ("fp32", "int8")  # held-out gates: bf16's gate is every input al
 def runs_of(f):
     return [r for r in RUNS if (not r.startswith("held") or f in HELD_FORMATS) and (r != "stream-early" or f == "int8")]
 ONCE = ("selftest", "check-model", "check-fmt", "check-hier")
-LINT_TOPS = ("fixedPointMultiplyAdd", "gpnae_horner", "barrel_mac", "gpnae_exp_split", "gpnae_coef_mem", "gpnae_act_in", "gpnae_post", "gpnae")  # the Makefile's, and gpnae_tail in bf16
+LINT_TOPS = ("fixedPointMultiplyAdd", "gpnae_horner", "barrel_mac", "gpnae_exp_split", "gpnae_coef_mem", "gpnae_desc_tab", "gpnae_act_in", "gpnae_post", "gpnae")  # the Makefile's, and gpnae_tail in bf16
 
 
 VCS_LINT_BASELINE = os.path.join(ROOT, "vcs_lint_baseline.txt")  # make lint SIM=vcs RECORD=1 FMT=<f> writes it on a real VCS run

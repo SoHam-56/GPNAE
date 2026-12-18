@@ -59,7 +59,7 @@ module TB_gpnae #(parameter int FAULT = 0, parameter int OUT_CAP = 64, parameter
   gpnae_pkg::tail_t cc_tail[gpnae_pkg::NUM_TIERS];
   if (sienna_fmt_pkg::HAS_FLOAT_TAIL) begin : G_CC_TAIL
     for (genvar t = 0; t < gpnae_pkg::NUM_TIERS; t++) begin : G_T
-      assign cc_tail[t] = dut.COEF.G_TAIL.tail[t];
+      assign cc_tail[t] = dut.ttab[t];
     end
   end else begin : G_CC_NO_TAIL
     for (genvar t = 0; t < gpnae_pkg::NUM_TIERS; t++) begin : G_T
@@ -88,7 +88,7 @@ module TB_gpnae #(parameter int FAULT = 0, parameter int OUT_CAP = 64, parameter
     k = gpnae_pkg::COEF_WORDS;
     for (int t = 0; t < gpnae_pkg::NUM_TIERS; t++)
       for (int d = 0; d < gpnae_pkg::NUM_DESC; d++) begin
-        q  = dut.COEF.desc[t][d];
+        q  = dut.dtab[t][d];
         ab = gpnae_pkg::A_DESC + gpnae_pkg::DESC_STRIDE * (t * gpnae_pkg::NUM_DESC + d);
         for (int j = 0; j < gpnae_pkg::PMAX; j++)
           coef_field(where, $sformatf("tier %0d descriptor %0d bound %0d", t, d, j), ab + j, 32'(q.bound[j]), loaded ? img_load[k+j] : img_def[k+j], bad);

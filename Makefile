@@ -42,7 +42,9 @@ DESIGN_FILES = \
 	$(SRC_DIR)/lane/gpnae_horner.sv \
 	$(SRC_DIR)/mac/barrel_mac.sv \
 	$(SRC_DIR)/lane/gpnae_exp_split.sv \
+	$(SRC_DIR)/memory/gpnae_coef_def_pkg.sv \
 	$(SRC_DIR)/memory/gpnae_coef_mem.sv \
+	$(SRC_DIR)/memory/gpnae_desc_tab.sv \
 	$(SRC_DIR)/lane/gpnae_act_in.sv \
 	$(SRC_DIR)/lane/gpnae_post.sv \
 	$(SRC_DIR)/lane/gpnae_tail.sv \
@@ -143,7 +145,7 @@ else
 	$(VERILATOR_DIR)_bm/sim
 endif
 
-LINT_TOPS = fixedPointMultiplyAdd gpnae_horner barrel_mac gpnae_exp_split gpnae_coef_mem gpnae_act_in gpnae_post gpnae
+LINT_TOPS = fixedPointMultiplyAdd gpnae_horner barrel_mac gpnae_exp_split gpnae_coef_mem gpnae_desc_tab gpnae_act_in gpnae_post gpnae
 # make lint SIM=vcs: VCS's +lint=all of each top, with and without SYNTHESIS (ArithmeticLibrary's scripts/vcs_lint.py; reported until vcs_lint_baseline.txt holds it)
 # gpnae is linted through testbenches/lint/gpnae_lint_top.sv: VCS rejects a top whose interface ports are unconnected (Error-[SV-UIP])
 lint:
@@ -171,7 +173,7 @@ else
 endif
 
 # check-fmt: the allowlist is the package and ArithmeticLibrary's units, and GPNAE's define-selected math modules.
-FMT_ALLOW = ^(ArithmeticLibrary/.*|src/(lane/gpnae_act_in|lane/gpnae_post|memory/gpnae_coef_mem|lane/gpnae_horner)\.sv)$$
+FMT_ALLOW = ^(ArithmeticLibrary/.*|src/(lane/gpnae_act_in|lane/gpnae_post|memory/gpnae_coef_def_pkg|memory/gpnae_coef_mem|lane/gpnae_horner)\.sv)$$
 check-fmt:
 	@bash $(ARIL)/scripts/check_fmt.sh $(PRJ_DIR) '$(FMT_ALLOW)' && echo "check-fmt OK: the tree passes" || { echo "check-fmt FAIL: the tree"; exit 1; }
 	@t=$$(mktemp -d); mkdir -p $$t/src/lane; cp $(SRC_DIR)/lane/gpnae.sv $$t/src/lane/; echo '// EXP_W' >> $$t/src/lane/gpnae.sv; \

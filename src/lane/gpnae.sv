@@ -28,7 +28,10 @@ module gpnae
     parameter int SET_WORDS     = 0,
     parameter int SET_JOIN      = gpnae_pkg::lane_join(SET_WORDS, K, 1 << ADDR_LINES, sienna_fmt_pkg::HORNER_STEP_LATENCY),
     parameter bit EARLY_START   = 1'b0,  // lane_link: a group may start with K words waiting, before the set's last word
-    parameter int SET_MAX       = 0  // set mode: the most sets a group takes (lane_link MAX_SETS; 0: as many as fit)
+    parameter int SET_MAX       = 0,  // set mode: the most sets a group takes (lane_link MAX_SETS; 0: as many as fit)
+    // C14: the descriptor and tail-set table (gpnae_desc_tab) is the lane's own (0), or one shared by a group of lanes, given on
+    // desc_tab_i / tail_tab_i (1; the writer takes a load-path write into it only while every lane it serves is idle).
+    parameter bit DESC_EXT      = 1'b0
 ) (
     input logic clk_i,
     input logic rstn_i,
@@ -46,7 +49,9 @@ module gpnae
     input logic                   coef_wr_i,
     input logic [LOAD_ADDR_W-1:0] coef_addr_i,
     input logic [           31:0] coef_data_i,
-    output logic                  idle_o  // no element in the lane: a coefficient write now is taken, one while it is low is refused
+    output logic                  idle_o,  // no element in the lane: a coefficient write now is taken, one while it is low is refused
+    input  desc_t                 desc_tab_i[NUM_TIERS][NUM_DESC],  // DESC_EXT: the shared table's descriptors (unused otherwise)
+    input  tail_t                 tail_tab_i[NUM_TIERS]             // DESC_EXT: its tail sets
     // idle_o is per element, not per set: it also rises between a set's groups, so a host must not load until the whole set is out.
 );
   localparam int DATA_WIDTH = sienna_fmt_pkg::DATA_WIDTH;
@@ -101,9 +106,16 @@ module gpnae
   localparam bit SET_MODE = (SET_WORDS > 0) && (SET_WORDS <= K);
   logic [1:0] fn_c;
   logic       byp_c, relu_c;
-  // The coefficient memory: its tier's descriptors and tail set, the MAC's read, the load path registered at the lane.
+  // The coefficient memory: the MAC's read, the load path registered at the lane. The group's descriptors and tail set: copies of the
+  // table's rows for its tier and function, taken as it starts (ld_a: SELU's x < 0 side, sigmoid x >= 0 or tanh; ld_b: sigmoid x < 0),
+  // and desc, the four-descriptor view gpnae_act_in selects from.
   desc_t            desc[NUM_DESC];
   tail_t            tset;
+  desc_t            dtab[NUM_TIERS][NUM_DESC];  // the table: the lane's own or the shared one
+  tail_t            ttab[NUM_TIERS];
+  desc_t            ld_a, ld_b;
+  logic [1:0]       tsel_i;  // tier_i, tier 3 (which does not exist; a_tier_valid) read as 0 as the table read did
+  logic             coef_we_q2;  // a write two cycles ago: its descriptor fields land at the next edge
   logic [COEF_ADDR_W-1:0] coef_raddr;
   logic [ACT_W-1:0] coef_rdata;
   logic             lane_idle, coef_we;  // a write lands only while the lane holds no element
@@ -255,7 +267,50 @@ module gpnae
     coef_data_q <= coef_data_i;
   end
   gpnae_coef_mem COEF (.clk_i(clk_i), .rstn_i(rstn_i), .wr_i(coef_we_q), .waddr_i(coef_addr_q), .wdata_i(coef_data_q), .raddr_i(coef_raddr),
-                       .rdata_o(coef_rdata), .tier_i(tier_q), .desc_o(desc), .tail_o(tset), .ready_o(coef_rdy));
+                       .rdata_o(coef_rdata), .ready_o(coef_rdy));
+  if (DESC_EXT) begin : G_DESC_EXT
+    assign dtab = desc_tab_i;
+    assign ttab = tail_tab_i;
+  end else begin : G_DESC_OWN  // the table registers the bus itself, so its fields land as the shared table's do
+    gpnae_desc_tab DTAB (.clk_i(clk_i), .rstn_i(rstn_i), .wr_i(coef_we), .waddr_i(coef_addr_i), .wdata_i(coef_data_i), .desc_o(dtab), .tail_o(ttab));
+    /* verilator lint_off UNUSEDSIGNAL */
+    desc_t unused_dtab_i[NUM_TIERS][NUM_DESC];
+    tail_t unused_ttab_i[NUM_TIERS];
+    /* verilator lint_on UNUSEDSIGNAL */
+    assign unused_dtab_i = desc_tab_i;
+    assign unused_ttab_i = tail_tab_i;
+  end
+  // A write taken at cycle t lands in the table's fields at edge t + 3 (bus, field decode, field), so no group starts (and copies its rows)
+  // while one is on its way: fs_ok is low for the two cycles after coef_we.
+  always_ff @(posedge clk_i or negedge rstn_i)
+    if (!rstn_i) coef_we_q2 <= 1'b0;
+    else coef_we_q2 <= coef_we_q;
+  assign tsel_i = (int'(tier_i) < NUM_TIERS) ? tier_i : 2'd0;
+  always_ff @(posedge clk_i or negedge rstn_i)
+    if (!rstn_i) begin
+      ld_a <= '0;
+      ld_b <= '0;
+    end else if ((fstate == F_IDLE || fstate == F_NEXT) && grp_go) begin
+      ld_a <= dtab[tsel_i][(fn_c == 2'(FN_SELU)) ? D_SELU : (fn_c == 2'(FN_SIG)) ? D_SIGP : D_TANH];
+      ld_b <= dtab[tsel_i][D_SIGN];
+    end
+  always_comb begin
+    desc[D_SELU] = ld_a;
+    desc[D_SIGP] = ld_a;
+    desc[D_SIGN] = ld_b;
+    desc[D_TANH] = ld_a;
+  end
+  if (sienna_fmt_pkg::HAS_FLOAT_TAIL) begin : G_TSET
+    always_ff @(posedge clk_i or negedge rstn_i)
+      if (!rstn_i) tset <= '0;
+      else if ((fstate == F_IDLE || fstate == F_NEXT) && grp_go) tset <= ttab[tsel_i];
+  end else begin : G_NO_TSET
+    assign tset = '0;
+    /* verilator lint_off UNUSEDSIGNAL */
+    tail_t unused_ttab[NUM_TIERS];
+    /* verilator lint_on UNUSEDSIGNAL */
+    assign unused_ttab = ttab;
+  end
 
   assign cap_now = (fstate == F_CAP) && cap_v[CAP_LAG-1];
 
@@ -365,7 +420,7 @@ module gpnae
   // The front starts a group into the free half: a MAC group once the MAC's loading bank is free; a ReLU or linear group (no MAC, results
   // at capture) only with the lane empty, so the back takes groups in start order; a group of another tier only with the bf16 tail idle
   // (it holds its tier's set while busy).
-  assign fs_ok = !busy[fp] && (byp_c ? (busy == '0 && !rx_on && !mac_busy_any) : mac_ldy) &&
+  assign fs_ok = !busy[fp] && (byp_c ? (busy == '0 && !rx_on && !mac_busy_any) : mac_ldy) && !coef_we_q && !coef_we_q2 &&
                  (!TAIL || tier_i == tier_q || (!tail_busy && !tq_v && tf_oh[0]));
   always_ff @(posedge clk_i or negedge rstn_i)
     if (!rstn_i) begin
@@ -882,6 +937,13 @@ module gpnae
   // The kinds the gating above ignores never occur in a format that does not build their path.
   a_kind_format: assert property (@(posedge clk_i) disable iff (!rstn_i) ai_v |-> ((TAIL || ai_kind != K_TAIL) && (EXP_PASS || ai_kind != K_EXP)))
     else $error("gpnae: a_kind_format: element %0d has kind %0d, whose path this build does not have", $sampled(ai_idx), $sampled(ai_kind));
+  // C14: a group's copies are its table's rows for as long as it is in flight (a write reaches the table only while the lane is idle, and
+  // no group starts before a taken write has landed).
+  a_desc_copy: assert property (@(posedge clk_i) disable iff (!rstn_i) (busy != '0) |->
+      (ld_a == dtab[int'(tier_q) < NUM_TIERS ? tier_q : 2'd0][(fn_q == 2'(FN_SELU)) ? D_SELU : (fn_q == 2'(FN_SIG)) ? D_SIGP : D_TANH])
+      && (ld_b == dtab[int'(tier_q) < NUM_TIERS ? tier_q : 2'd0][D_SIGN])
+      && (!TAIL || tset == ttab[int'(tier_q) < NUM_TIERS ? tier_q : 2'd0]))
+    else $error("gpnae: a_desc_copy: the group's descriptor or tail copy differs from its table's tier %0d", tier_q);
   a_tier_valid: assert property (@(posedge clk_i) disable iff (!rstn_i) start_seen |-> (int'(tier_q) < NUM_TIERS))
     else $error("gpnae: a_tier_valid: tier %0d does not exist (0 to %0d)", tier_q, NUM_TIERS - 1);
 `endif
