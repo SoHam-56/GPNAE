@@ -261,6 +261,7 @@ module gpnae
       .start_i     (mac_start),
       .coeff_addr_o(coef_raddr),
       .coeff_data_i(coef_rdata),
+      .ld_ready_o  (),  // one group at a time until the lane overlaps its stages (#3a-2)
       .res_valid_o (mac_res_valid),
       .res_data_o  (mac_res),
       .busy_o      (),

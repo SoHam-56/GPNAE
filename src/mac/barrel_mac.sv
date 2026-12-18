@@ -6,6 +6,9 @@
 // max(degree) + 1 rounds; a slot of lower degree joins at its own degree, its earlier rounds writing its accumulator back as 0, so its
 // result never depends on its group. Coefficients come from the lane's memory on coeff_addr_o, read back on coeff_data_i
 // gpnae_pkg::COEF_READ_LATENCY cycles later. No format here: the step's latency and coefficient lag are the package's.
+// Two banks of slots and accumulators (#3a-2): the next group loads into the idle bank while a group runs, and its start, if given
+// early, is held until the running group has drained; the drained group's results then go out from its bank while the next one runs.
+// Used one group at a time (load, start, wait for done_o) every output keeps the single-bank timing.
 module barrel_mac #(
     parameter int  K           = 32,
     parameter int  COEF_ADDR_W = 7,
@@ -25,6 +28,7 @@ module barrel_mac #(
     // Coefficient memory read: the word at coeff_addr_o is on coeff_data_i READ cycles later.
     output logic [COEF_ADDR_W-1:0] coeff_addr_o,
     input  logic [      ACT_W-1:0] coeff_data_i,
+    output logic                   ld_ready_o,  // a load or start may come this cycle: the loading bank is free of its last group's results
 
     // Result phase: one per cycle, in load order.
     output logic             res_valid_o,
@@ -39,17 +43,22 @@ module barrel_mac #(
   localparam int SW      = $clog2(K);
   localparam int ADDR_AT = LAG - READ;  // cycles after the issue the address is on coeff_addr_o
 
-  typedef enum logic [1:0] {LOAD, RUN, DRAIN, EMIT} state_t;
+  typedef enum logic [1:0] {LOAD, RUN, DRAIN} state_t;
 
-  // The slots.
-  logic [      ACT_W-1:0] xop  [K];  // operands, one per slot
-  logic [      ACT_W-1:0] acc  [K];  // accumulators, one per slot
-  logic [COEF_ADDR_W-1:0] sbase[K];
-  logic [            3:0] sdeg [K];
-  logic [            1:0] sfrac[K];
-  // The group.
+  // The slots, two banks: rb runs (or loads, while the run is idle), the other loads the next group or holds the drained one's results.
+  logic [      ACT_W-1:0] xop  [2][K];  // operands, one per slot
+  logic [      ACT_W-1:0] acc  [2][K];  // accumulators, one per slot
+  logic [COEF_ADDR_W-1:0] sbase[2][K];
+  logic [            3:0] sdeg [2][K];
+  logic [            1:0] sfrac[2][K];
+  logic [SW:0] nl[2];  // slots loaded in each bank
+  logic [ 3:0] maxd[2];  // each bank's highest degree: a group runs max_deg + 1 rounds
+  logic        rb;  // the run's bank
+  logic        lb;  // the bank a load goes to: the run's while it is idle, else the other
+  logic        st_pend;  // a start came while the run was busy: the loaded bank runs once the run drains
+  // The group running.
   logic [SW:0] n_elems;  // how many slots this group uses
-  logic [ 3:0] max_deg;  // the group's highest degree: it runs max_deg + 1 rounds
+  logic [ 3:0] max_deg;  // the group's highest degree
   state_t state;
   logic [SW:0]   slot;  // slot being issued this cycle
   // The issuing slot's operands and degree, read a cycle early from slot_ahead (the next slot, a register): the K:1 selects off the
@@ -62,10 +71,13 @@ module barrel_mac #(
   logic [COEF_ADDR_W-1:0] p_base;  // the issuing slot's coefficient base, read a cycle early with the operands
   logic [SW+1:0] period;  // max(n_elems, LOOP + 1): a round never shortens below the recurrence
   logic [   3:0] round;  // 0 .. max_deg; round r reads c_(max_deg - r)
-  logic [  SW:0] emit_idx;
   logic [$clog2(LOOP+2):0] drain_cnt;
+  // The results: a drained group's bank, read out one a cycle while the next group may run.
+  logic          em_on;  // reading out
+  logic          eb;  // its bank
+  logic [  SW:0] emit_idx, em_last;
   // Issue pipeline: slot, round and pad ride with each step, to address its coefficient READ cycles before stage LAG and write back at
-  // LOOP - 1.
+  // LOOP - 1 (into the run's bank: it does not change before the run has drained).
   logic          v_dly   [LOOP];
   logic [SW-1:0] slot_dly[LOOP];
   logic [   3:0] rnd_dly [LOOP];
@@ -75,6 +87,9 @@ module barrel_mac #(
   logic [ACT_W-1:0] step_y, step_c;
   logic             iss_pad;  // the issuing round's index is above the slot's degree
   logic             c_pad;  // the coefficient's step is a pad, with the data at issue + LAG
+  logic             drained;  // the run's last write-back has landed this cycle: it may hand its bank over
+  logic             go;  // a group starts running this cycle (from LOAD, or straight after a drain with a held start)
+  logic             go_bank;  // its bank
 `ifdef SYNTHESIS
   /* verilator lint_off UNUSEDSIGNAL */
   logic unused_done;  // step_done is checked in simulation only
@@ -118,29 +133,46 @@ module barrel_mac #(
   gpnae_horner STEP (.clk_i(clk_i), .rstn_i(rstn_i), .valid_i(step_valid), .x_i(p_x), .acc_i(p_acc), .frac_i(p_frac), .c_i(step_c),
                      .y_o(step_y), .done_o(step_done));
 
-  assign busy_o = (state != LOAD);
+  // A load goes to the run's bank while the run is idle, else to the other; that bank must have read out its last results.
+  assign lb         = (state == LOAD) ? rb : !rb;
+  assign ld_ready_o = !(em_on && eb == lb) && !st_pend;
+  assign drained    = (state == DRAIN) && (int'(drain_cnt) == LOOP + 1);
+  // A start from LOAD runs the loading bank; a held start runs the other bank as soon as the run has drained and the read-out is free.
+  assign go      = ((state == LOAD) && start_i && (nl[rb] != '0 || ld_valid_i)) || (drained && st_pend);
+  assign go_bank = (state == LOAD) ? rb : !rb;
+
+  assign busy_o = (state != LOAD) || em_on;
   assign period = (n_elems >= MIN_PER[SW:0]) ? {1'b0, n_elems} : MIN_PER[SW+1:0];
 
   always_ff @(posedge clk_i or negedge rstn_i) begin
     if (!rstn_i) begin
       state       <= LOAD;
+      rb          <= 1'b0;
+      st_pend     <= 1'b0;
       n_elems     <= '0;
       max_deg     <= '0;
       slot        <= '0;
       slot_ahead  <= '0;
       {p_x, p_acc, p_frac, p_deg, p_base} <= '0;
       round       <= '0;
+      em_on       <= 1'b0;
+      eb          <= 1'b0;
       emit_idx    <= '0;
+      em_last     <= '0;
       drain_cnt   <= '0;
       res_valid_o <= 1'b0;
       res_data_o  <= '0;
       done_o      <= 1'b0;
-      for (int i = 0; i < K; i++) begin
-        xop[i]   <= '0;
-        acc[i]   <= '0;
-        sbase[i] <= '0;
-        sdeg[i]  <= '0;
-        sfrac[i] <= '0;
+      for (int b = 0; b < 2; b++) begin
+        nl[b]   <= '0;
+        maxd[b] <= '0;
+        for (int i = 0; i < K; i++) begin
+          xop[b][i]   <= '0;
+          acc[b][i]   <= '0;
+          sbase[b][i] <= '0;
+          sdeg[b][i]  <= '0;
+          sfrac[b][i] <= '0;
+        end
       end
       for (int i = 0; i < LOOP; i++) begin
         v_dly[i]    <= 1'b0;
@@ -164,75 +196,84 @@ module barrel_mac #(
         pad_dly[i]  <= pad_dly[i-1];
       end
 
-      // Accumulator write-back, LOOP cycles after the issue; a pad round writes 0, the accumulator's start.
-      if (v_dly[LOOP-1]) acc[slot_dly[LOOP-1]] <= pad_dly[LOOP-1] ? '0 : step_y;
+      // Accumulator write-back, LOOP cycles after the issue, into the run's bank; a pad round writes 0, the accumulator's start.
+      if (v_dly[LOOP-1]) acc[rb][slot_dly[LOOP-1]] <= pad_dly[LOOP-1] ? '0 : step_y;
 
-      case (state)
-        LOAD: begin
-          if (ld_valid_i) begin
-            xop[n_elems[SW-1:0]]   <= ld_data_i;
-            acc[n_elems[SW-1:0]]   <= '0;  // the first product is x * 0
-            sbase[n_elems[SW-1:0]] <= ld_base_i;
-            sdeg[n_elems[SW-1:0]]  <= ld_deg_i;
-            sfrac[n_elems[SW-1:0]] <= ld_frac_i;
-            n_elems                <= n_elems + 1;
-            if (n_elems == '0 || ld_deg_i > max_deg) max_deg <= ld_deg_i;
-          end
-          if (start_i && (n_elems != '0 || ld_valid_i)) begin
-            state      <= RUN;
-            slot       <= '0;
-            slot_ahead <= (SW + 1)'(1);  // a round is at least MIN_PER > 1 slots
-            round      <= '0;
-            // slot 0's operands for the first issue: round 0's accumulator is 0; a group of one loads its word in this cycle
-            p_x    <= (ld_valid_i && n_elems == '0) ? ld_data_i : xop[0];
-            p_acc  <= '0;
-            p_frac <= (ld_valid_i && n_elems == '0) ? ld_frac_i : sfrac[0];
-            p_deg  <= (ld_valid_i && n_elems == '0) ? ld_deg_i : sdeg[0];
-            p_base <= (ld_valid_i && n_elems == '0) ? ld_base_i : sbase[0];
-          end
-        end
+      // Loads, into the loading bank, at any time it is ready.
+      if (ld_valid_i) begin
+        xop[lb][nl[lb][SW-1:0]]   <= ld_data_i;
+        acc[lb][nl[lb][SW-1:0]]   <= '0;  // the first product is x * 0
+        sbase[lb][nl[lb][SW-1:0]] <= ld_base_i;
+        sdeg[lb][nl[lb][SW-1:0]]  <= ld_deg_i;
+        sfrac[lb][nl[lb][SW-1:0]] <= ld_frac_i;
+        nl[lb]                    <= nl[lb] + 1;
+        if (nl[lb] == '0 || ld_deg_i > maxd[lb]) maxd[lb] <= ld_deg_i;
+      end
+      if (start_i && state != LOAD) st_pend <= 1'b1;  // held until the run drains
 
-        RUN: begin
-          // Next cycle's slot and its operands, the write-back landing now forwarded.
-          slot_ahead <= ({1'b0, slot_ahead} == period - 1) ? '0 : slot_ahead + 1;
-          p_x    <= xop[slot_ahead[SW-1:0]];
-          p_acc  <= (v_dly[LOOP-1] && slot_dly[LOOP-1] == slot_ahead[SW-1:0]) ? (pad_dly[LOOP-1] ? '0 : step_y) : acc[slot_ahead[SW-1:0]];
-          p_frac <= sfrac[slot_ahead[SW-1:0]];
-          p_deg  <= sdeg[slot_ahead[SW-1:0]];
-          p_base <= sbase[slot_ahead[SW-1:0]];
-          // One slot per cycle, padded to `period` so a round is never shorter than the recurrence.
-          if ({1'b0, slot} == period - 1) begin
-            slot <= '0;
-            if (round == max_deg) state <= DRAIN;
-            else round <= round + 1;
-          end else begin
-            slot <= slot + 1;
-          end
-        end
+      // The read-out: one result a cycle from the drained bank, done_o with the last.
+      if (em_on) begin
+        res_valid_o <= 1'b1;
+        res_data_o  <= acc[eb][emit_idx[SW-1:0]];
+        if (emit_idx == em_last) begin
+          em_on       <= 1'b0;
+          nl[eb]      <= '0;
+          done_o      <= 1'b1;
+        end else emit_idx <= emit_idx + 1;
+      end
+      if (drained) begin  // the drained bank's read-out starts next cycle (a held start waits, below, for a free read-out)
+        em_on    <= 1'b1;
+        eb       <= rb;
+        emit_idx <= '0;
+        em_last  <= n_elems - 1'b1;
+      end
 
-        DRAIN: begin
+      if (go) begin
+        // slot 0's operands for the first issue: round 0's accumulator is 0; a group of one loads its word in this cycle
+        state      <= RUN;
+        rb         <= go_bank;
+        st_pend    <= 1'b0;
+        slot       <= '0;
+        slot_ahead <= (SW + 1)'(1);  // a round is at least MIN_PER > 1 slots
+        round      <= '0;
+        drain_cnt  <= '0;
+        n_elems    <= (ld_valid_i && lb == go_bank) ? nl[go_bank] + 1'b1 : nl[go_bank];
+        max_deg    <= (ld_valid_i && lb == go_bank && (nl[go_bank] == '0 || ld_deg_i > maxd[go_bank])) ? ld_deg_i : maxd[go_bank];
+        p_x    <= (ld_valid_i && lb == go_bank && nl[go_bank] == '0) ? ld_data_i : xop[go_bank][0];
+        p_acc  <= '0;
+        p_frac <= (ld_valid_i && lb == go_bank && nl[go_bank] == '0) ? ld_frac_i : sfrac[go_bank][0];
+        p_deg  <= (ld_valid_i && lb == go_bank && nl[go_bank] == '0) ? ld_deg_i : sdeg[go_bank][0];
+        p_base <= (ld_valid_i && lb == go_bank && nl[go_bank] == '0) ? ld_base_i : sbase[go_bank][0];
+      end else begin
+        case (state)
+          RUN: begin
+            // Next cycle's slot and its operands, the write-back landing now forwarded.
+            slot_ahead <= ({1'b0, slot_ahead} == period - 1) ? '0 : slot_ahead + 1;
+            p_x    <= xop[rb][slot_ahead[SW-1:0]];
+            p_acc  <= (v_dly[LOOP-1] && slot_dly[LOOP-1] == slot_ahead[SW-1:0]) ? (pad_dly[LOOP-1] ? '0 : step_y) : acc[rb][slot_ahead[SW-1:0]];
+            p_frac <= sfrac[rb][slot_ahead[SW-1:0]];
+            p_deg  <= sdeg[rb][slot_ahead[SW-1:0]];
+            p_base <= sbase[rb][slot_ahead[SW-1:0]];
+            // One slot per cycle, padded to `period` so a round is never shorter than the recurrence.
+            if ({1'b0, slot} == period - 1) begin
+              slot <= '0;
+              if (round == max_deg) state <= DRAIN;
+              else round <= round + 1;
+            end else begin
+              slot <= slot + 1;
+            end
+          end
           // Count out the in-flight steps rather than watching the valid pipeline.
-          if (int'(drain_cnt) == LOOP + 1) begin
-            state     <= EMIT;
-            emit_idx  <= '0;
-            drain_cnt <= '0;
-          end else drain_cnt <= drain_cnt + 1;
-        end
-
-        EMIT: begin
-          res_valid_o <= 1'b1;
-          res_data_o  <= acc[emit_idx[SW-1:0]];
-          if (emit_idx == n_elems - 1) begin
-            state   <= LOAD;
-            n_elems <= '0;
-            done_o  <= 1'b1;
-          end else begin
-            emit_idx <= emit_idx + 1;
+          DRAIN: begin
+            if (drained) begin
+              state     <= LOAD;
+              rb        <= !rb;  // the next group loads (or has loaded) in the other bank
+              drain_cnt <= '0;
+            end else drain_cnt <= drain_cnt + 1;
           end
-        end
-
-        default: state <= LOAD;
-      endcase
+          default: ;
+        endcase
+      end
     end
   end
 
@@ -243,15 +284,20 @@ module barrel_mac #(
   a_step_pairs: assert property (@(posedge clk_i) disable iff (!rstn_i) step_done == v_dly[LOOP-1])
     else $error("barrel_mac: a_step_pairs: the Horner step's done_o is not the write-back's valid");
   // A load comes only while loading, and a group never takes more than K slots.
-  a_load_room: assert property (@(posedge clk_i) disable iff (!rstn_i) ld_valid_i |-> (state == LOAD && int'(n_elems) < K))
-    else $error("barrel_mac: a_load_room: a load while busy or into a full group (%0d slots)", n_elems);
+  a_load_room: assert property (@(posedge clk_i) disable iff (!rstn_i) ld_valid_i |-> (ld_ready_o && int'(nl[lb]) < K))
+    else $error("barrel_mac: a_load_room: a load into bank %0d while its results are read out, or into a full group (%0d slots)", lb, nl[lb]);
+  // A held start has a loaded bank behind it, and only one is held; the read-out is free whenever a group drains (a run outlasts it).
+  a_start_held: assert property (@(posedge clk_i) disable iff (!rstn_i) start_i && state != LOAD |-> !st_pend && (nl[!rb] != '0 || ld_valid_i))
+    else $error("barrel_mac: a_start_held: a start while busy with %0d slots loaded in the next bank, or a second held start", nl[!rb]);
+  a_readout_free: assert property (@(posedge clk_i) disable iff (!rstn_i) drained |-> (!em_on || emit_idx == em_last))
+    else $error("barrel_mac: a_readout_free: a group drained while the one before was still being read out (%0d of %0d)", emit_idx, em_last);
   // The prefetch: slot_ahead is the next slot, and every issue's operands are what the slot holds when it issues.
   a_slot_ahead: assert property (@(posedge clk_i) disable iff (!rstn_i) state == RUN |->
       int'(slot_ahead) == ((int'(slot) == int'(period) - 1) ? 0 : int'(slot) + 1))
     else $error("barrel_mac: a_slot_ahead: slot_ahead %0d is not the slot after %0d (period %0d)", slot_ahead, slot, period);
   a_prefetch: assert property (@(posedge clk_i) disable iff (!rstn_i) step_valid |->
-      p_x == xop[slot[SW-1:0]] && p_acc == acc[slot[SW-1:0]] && p_frac == sfrac[slot[SW-1:0]] && p_deg == sdeg[slot[SW-1:0]] &&
-      p_base == sbase[slot[SW-1:0]])
+      p_x == xop[rb][slot[SW-1:0]] && p_acc == acc[rb][slot[SW-1:0]] && p_frac == sfrac[rb][slot[SW-1:0]] && p_deg == sdeg[rb][slot[SW-1:0]] &&
+      p_base == sbase[rb][slot[SW-1:0]])
     else $error("barrel_mac: a_prefetch: slot %0d issued with prefetched operands that are not its own", slot);
 `endif
 endmodule
