@@ -550,8 +550,12 @@ module gpnae
   end
 
   // The back takes the oldest group once its results are complete (and, to emit, once K output credits are held: no put waits mid-group).
-  logic b_take;
-  assign b_take    = (bstate == B_IDLE) && oq_v0 && rdy[oq_p0] && (int'(out_cnt) >= K + int'(res_put));  // a put now spends its credit
+  // A group's results complete as the MAC's read-out ends (mac_done, half rp) or as a bypass group's last word is captured (half cp); the
+  // back takes it on that pulse, as the one-group lane went to its post or emit, so a lone group's cycles are unchanged.
+  logic b_take, c_byp;
+  assign c_byp     = cap_now && byp_h[cp] && (ld_idx == grp_last);
+  assign b_take    = (bstate == B_IDLE) && oq_v0 && (rdy[oq_p0] || (mac_done && rp == oq_p0) || (c_byp && cp == oq_p0)) &&
+                     (int'(out_cnt) >= K + int'(res_put));  // a put now spends its credit
   assign b_go_post = b_take && !byp_h[oq_p0];
 
   always_ff @(posedge clk_i or negedge rstn_i) begin
