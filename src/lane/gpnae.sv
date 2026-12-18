@@ -464,15 +464,19 @@ module gpnae
   // register below loads it (a_rx_next checks the two agree), and the n / under entries at rx_idx and the two after it as registers:
   // the receive only picks advance or hold at the last level (gstate -> rx_idx_n -> the 32:1 select -> n_rx was fp32's 1.008 ns at
   // ee4faf2). The read-out starts two cycles after the MAC's drain_o, long after act_in wrote the group's entries, so nothing forwards.
-  logic rx_rst, rx_adv;
+  // The read-out restarts the cycle after the MAC's drain_o: the group before puts its last result (and done) by then, into its own half.
+  logic rx_rst, rx_adv, drain_q;
   logic rx_h;  // the half the reset reads: the MAC queue's head
+  always_ff @(posedge clk_i or negedge rstn_i)
+    if (!rstn_i) drain_q <= 1'b0;
+    else drain_q <= mac_drain;
   assign rx_h   = mq_p0;
-  assign rx_rst = mac_drain;
+  assign rx_rst = drain_q;
   assign rx_adv = mac_res_valid;
   always_comb begin
     rx_idx_n = rx_idx;
-    if (rx_rst) rx_idx_n = '0;
     if (rx_adv) rx_idx_n = rx_idx + 1;
+    if (rx_rst) rx_idx_n = '0;  // with the group before's last result: the reset wins
   end
   always_ff @(posedge clk_i or negedge rstn_i)
     if (!rstn_i) begin
@@ -742,17 +746,17 @@ module gpnae
         end
       end
 
-      // ── the read-out: the MAC's results of its oldest group into that half ──
+      // ── the read-out: the MAC's results of its oldest group into that half (the group before's done may come in the same cycle) ──
+      if (mac_done) begin
+        rx_on   <= 1'b0;
+        rdy[rp] <= 1'b1;
+      end
       if (rx_rst) begin
         rp      <= mq_p0;
         rx_on   <= 1'b1;
         rx_idx  <= '0;
         rx_last <= nl_h[mq_p0];
       end else if (mac_res_valid) rx_idx <= rx_idx + 1;
-      if (mac_done) begin
-        rx_on   <= 1'b0;
-        rdy[rp] <= 1'b1;
-      end
 
       // ── the back ──
       case (bstate)

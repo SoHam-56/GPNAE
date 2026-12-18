@@ -29,7 +29,8 @@ module barrel_mac #(
     output logic [COEF_ADDR_W-1:0] coeff_addr_o,
     input  logic [      ACT_W-1:0] coeff_data_i,
     output logic                   ld_ready_o,  // a load or start may come this cycle: the loading bank is free of its last group's results
-    output logic                   drain_o,  // the running group has drained: its results start out on res_valid_o two cycles later
+    output logic                   drain_o,  // the running group has drained: its results start out on res_valid_o two cycles later, and
+                                             // the group before's last (with its done_o) is out by the cycle after
 
     // Result phase: one per cycle, in load order.
     output logic             res_valid_o,
@@ -137,7 +138,9 @@ module barrel_mac #(
   // A load goes to the run's bank while the run is idle, else to the other; that bank must have read out its last results.
   assign lb         = (state == LOAD) ? rb : !rb;
   assign ld_ready_o = !(em_on && eb == lb) && !st_pend;
-  assign drained    = (state == DRAIN) && (int'(drain_cnt) == LOOP + 1);
+  // Drained once the last write-back has landed and the read-out is free (idle, or putting the group before's last result this cycle):
+  // a short group could otherwise drain while a long one before it is still being read out, and restart the read-out over it.
+  assign drained    = (state == DRAIN) && (int'(drain_cnt) == LOOP + 1) && (!em_on || emit_idx == em_last);
   assign drain_o    = drained;
   // A start from LOAD runs the loading bank; a held start runs the other bank as soon as the run has drained and the read-out is free.
   // A start on the drain cycle itself runs as a held one: latched there, it would find LOAD next cycle with no start_i (a hang).
@@ -272,7 +275,7 @@ module barrel_mac #(
               state     <= LOAD;
               rb        <= !rb;  // the next group loads (or has loaded) in the other bank
               drain_cnt <= '0;
-            end else drain_cnt <= drain_cnt + 1;
+            end else if (int'(drain_cnt) != LOOP + 1) drain_cnt <= drain_cnt + 1;  // else holds, drained, for the read-out
           end
           default: ;
         endcase
