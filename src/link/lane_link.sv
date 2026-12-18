@@ -92,8 +92,10 @@ module lane_link #(
     assign grp_words_o = (ADDR_LINES + 1)'(int'(take) * SET_WORDS);
   end else begin : G_LEGACY
     // A set waits in the FIFO for its last put (or, EARLY_START, for a full group of K: a set longer than the FIFO streams in, N64 and
-    // beyond); G_NEXT then takes whatever is queued.
-    assign grp_go_o    = (fifo_count_i != '0) && out_ok_o && ((idle_i && (last_pend || (EARLY_START && int'(fifo_count_i) >= K))) || next_i);
+    // beyond). G_NEXT continues a set with a full K, or takes the rest once its last put is in: the overlapped lane reaches G_NEXT right
+    // after a group's capture, while the next set may still be arriving, so taking whatever was queued split sets into short groups.
+    assign grp_go_o    = (fifo_count_i != '0) && out_ok_o &&
+                         ((idle_i && (last_pend || (EARLY_START && int'(fifo_count_i) >= K))) || (next_i && (last_pend || int'(fifo_count_i) >= K)));
     assign grp_words_o = '0;
     logic unused_set;  // the set-mode inputs and state, read only there
     assign unused_set = flush_i ^ (^take);
@@ -108,9 +110,10 @@ module lane_link #(
     end else begin
       in_owed   <= in_owed + (ADDR_LINES + 1)'(fifo_pop_i) - (ADDR_LINES + 1)'(in_owed != '0);
       in_cr     <= in_owed != '0;
-      // A last put sets it, a group start clears it; the start counts the FIFO before a put in the same cycle.
+      // A last put sets it, a group start that takes the whole FIFO clears it (one of K words, with more queued, may leave a last put
+      // behind: the flag stays, so the rest is never stranded); the start counts the FIFO before a put in the same cycle.
       if (in.put && in.data[DATA_WIDTH]) last_pend <= 1'b1;
-      else if (grp_go_o) last_pend <= 1'b0;
+      else if (grp_go_o && (SET_MODE || int'(fifo_count_i) <= K)) last_pend <= 1'b0;
       if (SET_MODE) sets_q <= sets_q + (ADDR_LINES + 1)'(in.put && in.data[DATA_WIDTH]) - (grp_go_o ? take : '0);
     end
   end

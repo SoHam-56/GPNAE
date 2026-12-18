@@ -438,12 +438,23 @@ module TB_gpnae #(parameter int FAULT = 0, parameter int OUT_CAP = 64, parameter
   end
 
   logic [3:0] gs_q;
-  // Sole writer of s_nobs and s_obs[]: a group starts where the lane front enters F_CAP, from F_IDLE or F_NEXT.
+  logic grp_busy_q;  // a group held a half of the lane (its front's start to its last result) the cycle before
+  logic grp_wait;    // a group was ready to start (its last put in, or K words) while the lane was busy, and has not started yet
+  logic grp_ready;
+  assign grp_ready = dut.fifo_count != '0 && (dut.last_pend || int'(dut.fifo_count) >= LANE_K);
+  // Sole writer of s_nobs, s_obs[] and grp_wait: a group starts where the lane front enters F_CAP, from F_IDLE or F_NEXT. The split
+  // lane's front goes idle while its back still emits (and a ReLU or linear group waits for the lane to empty), so a start from F_IDLE
+  // of a group that was ready while a group was still in the lane is a start while busy: recorded as from G_NEXT, the one-group lane's
+  // state for it (stream_starts' model).
   always @(posedge clk) begin
     gs_q <= lane_gs;
+    grp_busy_q <= dut.busy != '0;
+    if (s_clear || (lane_gs == GS_CAP && gs_q != GS_CAP)) grp_wait <= 1'b0;
+    else if (grp_ready && lane_gs != GS_CAP && (dut.busy != '0 || lane_gs != GS_IDLE)) grp_wait <= 1'b1;  // in F_CAP the FIFO still
+    // counts the group being captured
     if (s_clear) s_nobs <= 0;
     else if (s_on && lane_gs == GS_CAP && gs_q != GS_CAP && s_nobs < S_BND) begin
-      s_obs[s_nobs] <= {4'd0, gs_q, 2'd0, lane_grp};  // state << 8 | size
+      s_obs[s_nobs] <= {4'd0, (gs_q == GS_IDLE && (grp_busy_q || grp_wait)) ? GS_NEXT : gs_q, 2'd0, lane_grp};  // state << 8 | size
       s_nobs        <= s_nobs + 1;
     end
   end
@@ -527,7 +538,7 @@ module TB_gpnae #(parameter int FAULT = 0, parameter int OUT_CAP = 64, parameter
           end
           put_in(s_in[wr], 1'b1);
           wr++;
-          if (mode == M_BUSY && ($isunknown(lane_gs) || lane_gs == GS_IDLE)) begin
+          if (mode == M_BUSY && ($isunknown(lane_gs) || (lane_gs == GS_IDLE && dut.busy == '0))) begin  // busy: the front, or a group in a half
             edge_err++;
             $display("  STREAM group %0d: the last put did not arrive while the lane was busy", g - 1);
           end

@@ -397,9 +397,12 @@ module gpnae
   // (a context free, TAILU/st -> ready_o -> start -> take) and fanned out to every entry's enable, the bf16 block's 0.942 ns at
   // 5ed7e7c (G_TAIL.TAILU/st_reg -> tfq_word_reg). The front is valid whenever the one-entry stage was, so every start is unchanged.
   logic [DATA_WIDTH-1:0] ai_wd[ACT_IN_LAT];  // fifo_data_o beside act_in: ai_wd[ACT_IN_LAT-1] is ai_idx's word
-  logic [SW:0]           tfq_idx[K];
-  logic [DATA_WIDTH-1:0] tfq_word[K];
-  logic [K:0]            tf_oh;  // one-hot of the queue's fill count
+  // Two groups are in flight (one per half), each with up to K tail elements: the queue holds 2 K (with K, the overlapped lane's
+  // second group overflowed it, the fill count's one-hot shifted out and the queue lost its elements: GPNAE bf16 fault-load, a_tail_fifo).
+  localparam int TQD = 2 * K;
+  logic [SW:0]           tfq_idx[TQD];
+  logic [DATA_WIDTH-1:0] tfq_word[TQD];
+  logic [TQD:0]          tf_oh;  // one-hot of the queue's fill count
   logic                  tf_push;
   logic                  tq_v, tq1_v, tail_take;
   /* verilator lint_off UNUSEDSIGNAL */  // the tail's inputs: unread without it, and its |x| drops the sign
@@ -426,7 +429,7 @@ module gpnae
     if (!rstn_i) begin
       tq_v  <= 1'b0;
       tq1_v <= 1'b0;
-      tf_oh <= (K + 1)'(1);
+      tf_oh <= (TQD + 1)'(1);
     end else begin
       tq_v  <= (tq_v && !tail_start) || tq1_v || tail_take;
       tq1_v <= (tq1_v && !tail_start) || (tq_v && !tail_start && tail_take);
@@ -436,13 +439,13 @@ module gpnae
   always_ff @(posedge clk_i) begin  // no reset: read only below the fill count / with tq_v
     ai_wd[0] <= fifo_data_o;
     for (int d = 1; d < ACT_IN_LAT; d++) ai_wd[d] <= ai_wd[d-1];
-    for (int e = 0; e < K; e++)
+    for (int e = 0; e < TQD; e++)
       if (tf_push && (tail_take ? tf_oh[e+1] : tf_oh[e])) begin
         tfq_idx[e]  <= {cp, ai_idx};
         tfq_word[e] <= ai_wd[ACT_IN_LAT-1];
-      end else if (tail_take && e < K - 1) begin
-        tfq_idx[e]  <= tfq_idx[(e < K - 1) ? e + 1 : e];
-        tfq_word[e] <= tfq_word[(e < K - 1) ? e + 1 : e];
+      end else if (tail_take && e < TQD - 1) begin
+        tfq_idx[e]  <= tfq_idx[(e < TQD - 1) ? e + 1 : e];
+        tfq_word[e] <= tfq_word[(e < TQD - 1) ? e + 1 : e];
       end
     if (tail_start || !tq_v) begin  // the front leaves or is empty: the second entry moves up, else entry 0 when taken
       tq_idx  <= tq1_v ? tq1_idx : tfq_idx[0];
@@ -460,7 +463,7 @@ module gpnae
   logic [SW+1:0]  tf_cnt, pend_cnt;
   always_comb begin
     tf_cnt = '0;
-    for (int ts = 0; ts <= K; ts++) if (tf_oh[ts]) tf_cnt = (SW + 2)'(ts);
+    for (int ts = 0; ts <= TQD; ts++) if (tf_oh[ts]) tf_cnt = (SW + 2)'(ts);
   end
   always_comb begin
     pend_oh  = '0;
