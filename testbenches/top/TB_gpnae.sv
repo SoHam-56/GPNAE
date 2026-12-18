@@ -198,23 +198,24 @@ module TB_gpnae #(parameter int FAULT = 0, parameter int OUT_CAP = 64, parameter
 
   // Cycles come from $time, not a clocked counter: Verilator's threaded scheduler gives the coroutine a stale view of one.
 
-  localparam logic [3:0] GS_IDLE = 4'd0, GS_CAP = 4'd1, GS_NEXT = 4'd9;  // gpnae's gstate_t encoding
-  logic [3:0] lane_gs;  // the lane's state, FIFO count and group size
+  localparam logic [3:0] GS_IDLE = 4'd0, GS_CAP = 4'd1, GS_NEXT = 4'd9, GS_LDRAIN = 4'd2;  // the lane front's states, named as the
+  // one-group lane's were (gpnae fstate_t F_IDLE 0, F_CAP 1, F_LDRAIN 2, F_NEXT 3): a group starts where the front enters F_CAP
+  logic [3:0] lane_gs;  // the lane front's state, FIFO count and group size
   logic [ADDR_LINES:0] lane_cnt;
   logic [5:0] lane_grp;  // a group's size, up to LANE_K = 32
   logic [$clog2(OUT_CAP + 1)-1:0] lane_ocnt;  // the lane's output credits
-  logic lane_pend, lane_ook;  // a last put waits, and K output credits are held
-  assign lane_gs   = dut.gstate;
+  logic lane_ook;  // K output credits are held
+  assign lane_gs   = (int'(dut.fstate) == 0) ? GS_IDLE : (int'(dut.fstate) == 1) ? GS_CAP : (int'(dut.fstate) == 3) ? GS_NEXT : GS_LDRAIN;
   assign lane_cnt  = dut.fifo_count;
   assign lane_grp  = 6'(dut.grp_n);
   assign lane_ocnt = dut.out_cnt;
-  assign lane_pend = dut.last_pend;
-  assign lane_ook  = dut.out_ok;
+  assign lane_ook  = int'(dut.out_cnt) >= LANE_K;
 
-  // The lane has words to start but waits for K output credits while every credit the consumer advertised is back: below K, a deadlock.
+  // The lane's back has a finished group to emit but waits for K output credits while every credit the consumer advertised is back:
+  // below K, a deadlock (the overlapped lane checks its credits before a group's emit, not at its start).
   logic starved;
-  assign starved = (lane_cnt != '0) && !lane_ook && ((lane_gs == GS_IDLE && lane_pend) || lane_gs == GS_NEXT) && owed == 0 && !ocred
-                   && int'(lane_ocnt) == out_slots && out_slots < LANE_K;
+  assign starved = dut.oq_v0 && (dut.bstate == '0) && !lane_ook && owed == 0 && !ocred && int'(lane_ocnt) == out_slots
+                   && out_slots < LANE_K;
   a_out_starved: assert property (@(posedge clk) disable iff (!rstn_i) !$rose(starved))
     else $error("a_out_starved: the lane waits for %0d output credits and holds all %0d the consumer advertised", LANE_K, out_slots);
 
@@ -437,7 +438,7 @@ module TB_gpnae #(parameter int FAULT = 0, parameter int OUT_CAP = 64, parameter
   end
 
   logic [3:0] gs_q;
-  // Sole writer of s_nobs and s_obs[]: a group starts where the lane enters G_CAP, from G_IDLE or G_NEXT.
+  // Sole writer of s_nobs and s_obs[]: a group starts where the lane front enters F_CAP, from F_IDLE or F_NEXT.
   always @(posedge clk) begin
     gs_q <= lane_gs;
     if (s_clear) s_nobs <= 0;
@@ -447,7 +448,7 @@ module TB_gpnae #(parameter int FAULT = 0, parameter int OUT_CAP = 64, parameter
     end
   end
 
-  // Every output written so far is back and the lane is in G_IDLE with an empty FIFO.
+  // Every output written so far is back and the lane front is idle with an empty FIFO.
   task automatic s_quiet(input int want);
     int guard;
     guard = 0;

@@ -157,6 +157,10 @@ else
 	  bash $(ARIL)/scripts/lint.sh "lint $$t $(FMT)" -Wall -Wno-fatal -DSYNTHESIS $(FMT_DEF) --top-module $$t $(PRJ_DIR)/scripts/lint_waivers.vlt $(DESIGN_FILES) || exit 1; \
 	  bash $(ARIL)/scripts/lint.sh "lint $$t $(FMT) sim" -Wall -Wno-fatal $(FMT_DEF) --top-module $$t $(PRJ_DIR)/scripts/lint_waivers.vlt $(DESIGN_FILES) || exit 1; done
 	@$(PYTHON) $(ARIL)/scripts/declared_first.py --label "gpnae $(FMT)" --top gpnae $(patsubst +define+%,-D %,$(FMT_DEF)) -D SYNTHESIS $(DESIGN_FILES)
+	@# The top bench elaborates: its hierarchical references into the lane resolve (a renamed lane signal broke every lane point, 2026-12-18).
+	@if verilator --lint-only --timing --assert --sv -Wno-fatal -Wno-lint -Wno-style $(FMT_DEF) -I$(SRC_DIR) -I$(TB_DIR) --top-module $(TOP_MODULE) \
+	  $(DESIGN_FILES) $(TB_DIR)/top/$(TESTBENCH) 2>&1 | command grep '%Error'; then echo "lint TB_gpnae $(FMT): FAIL"; exit 1; \
+	else echo "lint TB_gpnae $(FMT): elaborates"; fi
 	@t=$$(mktemp -d); sed 's/^endmodule/  logic lint_planted;\nendmodule/' $(SRC_DIR)/lane/gpnae.sv > $$t/gpnae.sv; \
 	if verilator --lint-only -Wall -Wno-fatal -DSYNTHESIS $(FMT_DEF) --top-module gpnae $(PRJ_DIR)/scripts/lint_waivers.vlt $(filter-out $(SRC_DIR)/lane/gpnae.sv,$(DESIGN_FILES)) \
 	  $$t/gpnae.sv 2>&1 | command grep -q "UNUSEDSIGNAL.*lint_planted"; then echo "lint control OK: a warning planted in gpnae.sv shows through the waivers"; \

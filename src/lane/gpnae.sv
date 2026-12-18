@@ -765,7 +765,7 @@ module gpnae
         B_IDLE: begin
           if (b_take) begin
             bp       <= oq_p0;
-            n_last   <= nl_h[oq_p0];
+            n_last   <= (c_byp && cp == oq_p0) ? grp_last : nl_h[oq_p0];  // a bypass group taken on its last capture: nl_h lands this edge
             iss_idx  <= '0;
             bdrain   <= '0;
             emit_idx <= '0;
