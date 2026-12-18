@@ -11,7 +11,10 @@ module lane_link #(
     // K / SET_WORDS of them, so one barrel group may run several sets and never part of one; it starts once JOIN sets are queued, or with
     // one when flush_i asks. SET_WORDS 0 (or > K): a group starts on a set's last put and takes what is queued, as before.
     parameter int SET_WORDS  = 0,
-    parameter int JOIN       = 1
+    parameter int JOIN       = 1,
+    // 1: a group starts only with K output credits, so nothing waits on the consumer mid-group; 0: the lane checks its credits itself
+    // before it emits a group (gpnae with its stages overlapped, #3a-2: groups start while the one before has not put its results)
+    parameter bit GO_NEEDS_OUT = 1'b1
 ) (
     input logic clk_i,
     input logic rstn_i,
@@ -60,7 +63,9 @@ module lane_link #(
   credit_counter #(.MAX(OUT_MAX), .CRW(OUT_CRW)) out_cc (.clk_i(clk_i), .rstn_i(rstn_i), .put_i(res_put_i), .credit_i(out.credit),
                                                         .has_credit_o(), .count_o(out_cnt));
   assign out_cnt_o = out_cnt;
-  assign out_ok_o  = int'(out_cnt) >= K + int'(res_put_i);  // a put this cycle spends its credit at this edge
+  logic out_ok;
+  assign out_ok    = int'(out_cnt) >= K + int'(res_put_i);  // a put this cycle spends its credit at this edge
+  assign out_ok_o  = out_ok || !GO_NEEDS_OUT;
   assign out.put   = res_put_i;
   assign out.data  = res_data_i;
 

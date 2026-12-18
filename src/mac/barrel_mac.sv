@@ -29,6 +29,7 @@ module barrel_mac #(
     output logic [COEF_ADDR_W-1:0] coeff_addr_o,
     input  logic [      ACT_W-1:0] coeff_data_i,
     output logic                   ld_ready_o,  // a load or start may come this cycle: the loading bank is free of its last group's results
+    output logic                   drain_o,  // the running group has drained: its results start out on res_valid_o two cycles later
 
     // Result phase: one per cycle, in load order.
     output logic             res_valid_o,
@@ -137,6 +138,7 @@ module barrel_mac #(
   assign lb         = (state == LOAD) ? rb : !rb;
   assign ld_ready_o = !(em_on && eb == lb) && !st_pend;
   assign drained    = (state == DRAIN) && (int'(drain_cnt) == LOOP + 1);
+  assign drain_o    = drained;
   // A start from LOAD runs the loading bank; a held start runs the other bank as soon as the run has drained and the read-out is free.
   assign go      = ((state == LOAD) && start_i && (nl[rb] != '0 || ld_valid_i)) || (drained && st_pend);
   assign go_bank = (state == LOAD) ? rb : !rb;
