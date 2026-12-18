@@ -10,6 +10,9 @@
 // Three accuracy tiers (tier_i: within 1%, 5%, 10%) each hold their own sets; the define picks the math (sienna_fmt_pkg).
 // Elements run in groups of up to K: captured from the FIFO, classified (gpnae_act_in) on the way into the barrel MAC, post-processed
 // one per cycle (gpnae_post), and retired in order on the output link once K output credits are held.
+// The stages overlap (#3a-2): a group is captured into the barrel MAC while the one before runs its rounds, and a group's results are
+// read out of the MAC, post-processed and emitted while the next runs. Each group in flight owns one half of the per-element buffers
+// (its parity) and that half's control words, so at most two groups are in the lane; ReLU and linear groups pass with the lane empty.
 module gpnae
   import gpnae_pkg::*;
 #(
@@ -58,21 +61,22 @@ module gpnae
   localparam bit EXP_PASS = !TAIL && !sienna_fmt_pkg::HAS_REQUANT_EPILOGUE;  // fp32: no float tail (bf16) and no requantize (int8)
   localparam int FN_SELU = 0, FN_SIG = 1, FN_TANH = 2;
 
-  typedef enum logic [3:0] {
-    G_IDLE,
-    G_CAP,
-    G_LDRAIN,
-    G_RUN,
-    G_RECV,
-    G_POST,
-    G_XWAIT,
-    G_POST2,
-    G_EMIT,
-    G_NEXT
-  } gstate_t;
-
-  // The group's state.
-  gstate_t gstate;
+  // The front: a group's capture into the input stage and the MAC's loading bank, then its start.
+  typedef enum logic [1:0] {F_IDLE, F_CAP, F_LDRAIN, F_NEXT} fstate_t;
+  // The back: a group's post passes and emit, once its MAC results are in (a ReLU or linear group: straight to the emit).
+  typedef enum logic [2:0] {B_IDLE, B_POST, B_XWAIT, B_POST2, B_EMIT} bstate_t;
+  fstate_t fstate;
+  bstate_t bstate;
+  // The groups in flight: each owns a buffer half, its parity.
+  logic       fp;  // the half the next group the front starts takes
+  logic [1:0] busy;  // per half: a group holds it, from the front's start to its last result put
+  logic [1:0] rdy;  // per half: the group's results are complete for the back (MAC read out, or captured for a bypass group)
+  logic       mq_v0, mq_v1, mq_p0, mq_p1;  // the MAC's groups in start order (their halves), for the read-out
+  logic       oq_v0, oq_v1, oq_p0, oq_p1;  // every group in start order, for the back
+  logic       rp;  // the half the MAC's read-out writes
+  logic       bp;  // the half the back works on
+  logic       fs_ok;  // the front may start a group now
+  logic       cp;  // the half of the group the front is capturing (act_in's writes go there)
   // The input FIFO.
   logic [DATA_WIDTH-1:0] fifo_data_o, fifo_next;  // the FIFO's output word, and the word it shows next cycle
   logic                  fifo_rd_en;
@@ -82,12 +86,18 @@ module gpnae
   logic fifo_pop, last_pend, grp_go, out_ok, res_put;
   logic [DATA_WIDTH-1:0] res_data;
   logic [$clog2(OUT_MAX + 1)-1:0] out_cnt;  // output credits held, from lane_link
-  // The group's function, tier and parameters, taken as it starts.
+  // The front group's function, tier and parameters, taken as it starts (the producer may move on to the next set's while it runs),
+  // and each half's own copy for the back.
   logic [1:0] fn_q, tier_q;
-  sienna_fmt_pkg::lane_params_t par_q;  // par_i at the group's start: the producer may move on to the next set's while this group runs
+  sienna_fmt_pkg::lane_params_t par_q;
+  logic [1:0] fn_h[2];
+  sienna_fmt_pkg::lane_params_t par_h[2];
+  logic [1:0] byp_h, relu_h;
+  logic [1:0] fn_b;  // the back's group's
+  sienna_fmt_pkg::lane_params_t par_b;
+  logic       relu_b;
   logic [ADDR_LINES:0] grp_words;  // set mode: the group's words, whole sets
   localparam bit SET_MODE = (SET_WORDS > 0) && (SET_WORDS <= K);
-  logic       byp_q, relu_q;
   logic [1:0] fn_c;
   logic       byp_c, relu_c;
   // The coefficient memory: its tier's descriptors and tail set, the MAC's read, the load path registered at the lane.
@@ -100,23 +110,21 @@ module gpnae
   logic                   coef_we_q;
   logic [LOAD_ADDR_W-1:0] coef_addr_q;
   logic [31:0]            coef_data_q;
-  // Per-element state.
-  logic [DATA_WIDTH-1:0] in_buf[K];  // the captured words
-  kind_t                 kind_buf[K];
-  logic [K-1:0]          neg_buf, under_buf;
-  logic [7:0]            n_buf[K];
-  logic [23:0]           aux_buf[K];
-  logic [ACT_W-1:0]      pol_buf[K];  // P from the MAC
-  logic [ACT_W-1:0]      e_buf[K];  // fp32 K_EXP: E = P 2^-n, made as P lands (its subtract at the post issue was fp32's 1.08 ns iss_idx path)
-  logic [DATA_WIDTH-1:0] res_buf[K];
-  logic [K-1:0]          res_rdy;
-  logic                  has_exp;  // the group has a K_EXP element: a second post pass
+  // Per-element state, a half per group in flight.
+  logic [DATA_WIDTH-1:0] in_buf[2][K];  // the captured words
+  kind_t                 kind_buf[2][K];
+  logic [K-1:0]          neg_buf[2], under_buf[2];
+  logic [7:0]            n_buf[2][K];
+  logic [23:0]           aux_buf[2][K];
+  logic [ACT_W-1:0]      pol_buf[2][K];  // P from the MAC
+  logic [ACT_W-1:0]      e_buf[2][K];  // fp32 K_EXP: E = P 2^-n, made as P lands (its subtract at the post issue was fp32's 1.08 ns iss_idx path)
+  logic [DATA_WIDTH-1:0] res_buf[2][K];
+  logic [K-1:0]          res_rdy[2];
+  logic [1:0]            has_exp;  // per half: the group has a K_EXP element: a second post pass
+  logic [SW:0] nl_h[2];  // per half: the group's last index
   logic [SW:0] ld_idx, rx_idx, iss_idx, emit_idx;
   logic [K-1:0] emit_oh;  // emit_idx one-hot: the emit's flags and words an AND-OR on it (emit_idx -> the K:1 selects -> res_data was the
                           // bf16 top's LANE, 0.996 ns at ee4faf2)
-  /* verilator lint_off UNUSEDSIGNAL */
-  logic [SW:0] n_elems;  // the group's size: the assertions' (the control compares against n_last)
-  /* verilator lint_on UNUSEDSIGNAL */
   /* verilator lint_off UNUSEDSIGNAL */
   logic [SW:0] rx_idx_n;  // rx_idx as it loads this edge (its top bit only in a_rx_next)
   /* verilator lint_on UNUSEDSIGNAL */
@@ -126,9 +134,13 @@ module gpnae
   logic        under_rx1;  // advance or hold at the last level (gstate -> rx_idx_n -> the 32:1 select -> n_rx was fp32's 1.008 ns at ee4faf2)
   logic [SW-1:0] rx1, rx2;
   logic [SW:0] pop_idx, grp_n;
-  logic [SW:0] grp_last, n_last;  // grp_n - 1 and n_elems - 1 as registers (ld_idx + 1 == grp_n and idx == n_elems - 1 were on the
-                                  // ld_idx -> drain_cnt / emit_idx and n_elems -> iss_idx paths, 1.007 ns at ee4faf2)
-  logic [3:0]  drain_cnt;
+  logic [SW:0] grp_last, n_last;  // grp_n - 1 and the back group's n_elems - 1 as registers (ld_idx + 1 == grp_n and idx == n_elems - 1
+                                  // were on the ld_idx -> drain_cnt / emit_idx and n_elems -> iss_idx paths, 1.007 ns at ee4faf2)
+  /* verilator lint_off UNUSEDSIGNAL */
+  logic [SW:0] rx_last;  // the read-out group's last index (the assertions')
+  /* verilator lint_on UNUSEDSIGNAL */
+  logic [3:0]  drain_cnt, bdrain;  // the front's (LDRAIN) and the back's (XWAIT)
+  logic        rx_on;  // the MAC is reading a group out
   logic        cap_now;
   // The input stage's outputs.
   logic                   ai_v;
@@ -142,7 +154,7 @@ module gpnae
   logic [7:0]             ai_n;
   logic [23:0]            ai_aux;
   // The barrel MAC.
-  logic             mac_start, mac_res_valid, mac_done;
+  logic             mac_start, mac_res_valid, mac_done, mac_ldy, mac_drain, mac_busy_any;
   logic [ACT_W-1:0] mac_res;
   // The post stage.
   logic                  post_issue, post_pass2;
@@ -150,14 +162,14 @@ module gpnae
   logic [SW-1:0]         pa_idx, pb_idx, pc_idx;
   logic [DATA_WIDTH-1:0] pa_data, pb_data, pc_data, byp_y;
   logic [SW-1:0]         pi;
-  // bf16's fp32 tail: its elements, their results parked until emit.
-  logic [K-1:0]          tail_buf, trdy;
+  // bf16's fp32 tail: its elements, their results parked until emit; an element's tail index is {half, index}.
+  logic [K-1:0]          tail_buf[2], trdy[2];
   /* verilator lint_off UNUSEDSIGNAL */
-  logic [K-1:0]          tail_pend;  // the elements waiting for the tail, not yet staged: the assertions' record (the FIFO picks)
+  logic [K-1:0]          tail_pend[2];  // the elements waiting for the tail, not yet staged: the assertions' record (the FIFO picks)
   /* verilator lint_on UNUSEDSIGNAL */
-  logic [DATA_WIDTH-1:0] tres_buf[K];
+  logic [DATA_WIDTH-1:0] tres_buf[2][K];
   logic                  tail_start, tail_done, tail_ready, tail_busy;
-  logic [SW-1:0]         tail_idx, tail_next;
+  logic [SW:0]           tail_idx, tail_next;
   logic [DATA_WIDTH-1:0] tail_res;
   /* verilator lint_off UNUSEDSIGNAL */
   logic unused_link;  // lane_link's own state: grp_go already holds it
@@ -203,7 +215,8 @@ module gpnae
       .OUT_CRW   (OUT_CRW),
       .SET_WORDS (SET_MODE ? SET_WORDS : 0),
       .JOIN      (SET_MODE ? SET_JOIN : 1),
-      .EARLY_START(EARLY_START)
+      .EARLY_START(EARLY_START),
+      .GO_NEEDS_OUT(1'b0)  // the back holds a group's emit until K credits are there
   ) link (
       .clk_i       (clk_i),
       .rstn_i      (rstn_i),
@@ -211,12 +224,12 @@ module gpnae
       .out         (out),
       .fifo_pop_i  (fifo_pop),
       .fifo_count_i(fifo_count),
-      .idle_i      (gstate == G_IDLE && coef_rdy),  // no group before the reset default is loaded
-      .next_i      (gstate == G_NEXT),
+      .idle_i      (fstate == F_IDLE && coef_rdy && fs_ok),  // no group before the reset default is loaded
+      .next_i      (fstate == F_NEXT && fs_ok),
       .flush_i     (flush_i),
       .res_put_i   (res_put),
       .res_data_i  (res_data),
-      .cap_i       (gstate == G_CAP && cap_v[CAP_LAG-1]),
+      .cap_i       (cap_now),
       .cap_data_i  (fifo_data_o),
       .grp_go_o    (grp_go),
       .out_ok_o    (out_ok),
@@ -242,10 +255,11 @@ module gpnae
   gpnae_coef_mem COEF (.clk_i(clk_i), .rstn_i(rstn_i), .wr_i(coef_we_q), .waddr_i(coef_addr_q), .wdata_i(coef_data_q), .raddr_i(coef_raddr),
                        .rdata_o(coef_rdata), .tier_i(tier_q), .desc_o(desc), .tail_o(tset), .ready_o(coef_rdy));
 
-  assign cap_now = (gstate == G_CAP) && cap_v[CAP_LAG-1];
+  assign cap_now = (fstate == F_CAP) && cap_v[CAP_LAG-1];
+
 
   // ── input stage: every non-bypass element as it is captured ──
-  gpnae_act_in #(.IW(SW)) ACTIN (.clk_i(clk_i), .rstn_i(rstn_i), .valid_i(cap_now && !byp_q), .idx_i(ld_idx[SW-1:0]), .word_i(fifo_data_o),
+  gpnae_act_in #(.IW(SW)) ACTIN (.clk_i(clk_i), .rstn_i(rstn_i), .valid_i(cap_now && !byp_h[cp]), .idx_i(ld_idx[SW-1:0]), .word_i(fifo_data_o),
                                  .fn_i(fn_q), .desc_i(desc), .par_i(par_q), .valid_o(ai_v), .idx_o(ai_idx), .op_o(ai_op), .base_o(ai_base),
                                  .deg_o(ai_deg), .frac_o(ai_frac), .kind_o(ai_kind), .neg_o(ai_neg), .n_o(ai_n), .under_o(ai_under),
                                  .aux_o(ai_aux));
@@ -263,9 +277,11 @@ module gpnae
       .start_i     (mac_start),
       .coeff_addr_o(coef_raddr),
       .coeff_data_i(coef_rdata),
+      .ld_ready_o  (mac_ldy),
+      .drain_o     (mac_drain),
       .res_valid_o (mac_res_valid),
       .res_data_o  (mac_res),
-      .busy_o      (),
+      .busy_o      (mac_busy_any),
       .done_o      (mac_done)
   );
   /* verilator lint_on PINCONNECTEMPTY */
@@ -276,6 +292,7 @@ module gpnae
   // K:1 selects off iss_idx in front of the post unit were the K = 32 lanes' limit at 3798aec (1.14-1.18); a prefetch whose index the
   // state decoded (pf_first ? 0 : iss_idx + 1), with a forward of P and E, was 4200cb3's (gstate -> q_e / q_pol, 1.08-1.16).
   logic             first_q;  // this cycle's issue is a pass's first: element 0
+  logic             b_go_post;  // the back takes a MAC group to its post pass this cycle
   kind_t            rn_kind;
   logic             rn_neg;
   logic [DATA_WIDTH-1:0] rn_in;
@@ -287,28 +304,28 @@ module gpnae
   logic [23:0]      q_aux;
   logic [ACT_W-1:0] q_pol, q_e;
   always_ff @(posedge clk_i) begin  // no reset: read only with post_issue / post_pass2
-    first_q <= ((gstate == G_RUN || gstate == G_RECV) && mac_done) || (gstate == G_XWAIT && drain_cnt == 4'(AL + 1));
-    rn_kind <= kind_buf[SW'(iss_idx + 1)];
-    rn_neg  <= neg_buf[SW'(iss_idx + 1)];
-    rn_in   <= in_buf[SW'(iss_idx + 1)];
-    rn_aux  <= aux_buf[SW'(iss_idx + 1)];
-    rn_pol  <= pol_buf[SW'(iss_idx + 1)];
-    rn_e    <= e_buf[SW'(iss_idx + 1)];
+    first_q <= b_go_post || (bstate == B_XWAIT && bdrain == 4'(AL + 1));
+    rn_kind <= kind_buf[bp][SW'(iss_idx + 1)];
+    rn_neg  <= neg_buf[bp][SW'(iss_idx + 1)];
+    rn_in   <= in_buf[bp][SW'(iss_idx + 1)];
+    rn_aux  <= aux_buf[bp][SW'(iss_idx + 1)];
+    rn_pol  <= pol_buf[bp][SW'(iss_idx + 1)];
+    rn_e    <= e_buf[bp][SW'(iss_idx + 1)];
   end
-  assign q_kind = first_q ? kind_buf[0] : rn_kind;
-  assign q_neg  = first_q ? neg_buf[0] : rn_neg;
-  assign q_in   = first_q ? in_buf[0] : rn_in;
-  assign q_aux  = first_q ? aux_buf[0] : rn_aux;
-  assign q_pol  = first_q ? pol_buf[0] : rn_pol;
-  assign q_e    = !EXP_PASS ? '0 : first_q ? e_buf[0] : rn_e;  // read only by the second pass
+  assign q_kind = first_q ? kind_buf[bp][0] : rn_kind;
+  assign q_neg  = first_q ? neg_buf[bp][0] : rn_neg;
+  assign q_in   = first_q ? in_buf[bp][0] : rn_in;
+  assign q_aux  = first_q ? aux_buf[bp][0] : rn_aux;
+  assign q_pol  = first_q ? pol_buf[bp][0] : rn_pol;
+  assign q_e    = !EXP_PASS ? '0 : first_q ? e_buf[bp][0] : rn_e;  // read only by the second pass
   assign pi         = iss_idx[SW-1:0];
-  assign post_issue = (gstate == G_POST);
-  assign post_pass2 = EXP_PASS && (gstate == G_POST2) && (q_kind == K_EXP);
+  assign post_issue = (bstate == B_POST);
+  assign post_pass2 = EXP_PASS && (bstate == B_POST2) && (q_kind == K_EXP);
   gpnae_post #(.IW(SW), .K(K)) POSTS (.clk_i(clk_i), .rstn_i(rstn_i), .issue_i(post_issue), .pass2_i(post_pass2), .idx_i(pi),
-                                      .kind_i(q_kind), .neg_i(q_neg), .fn_i(fn_q), .x_i(q_in), .aux_i(q_aux),
-                                      .p_i(q_pol), .e_i(q_e), .par_i(par_q), .byp_x_i(fifo_data_o),
+                                      .kind_i(q_kind), .neg_i(q_neg), .fn_i(fn_b), .x_i(q_in), .aux_i(q_aux),
+                                      .p_i(q_pol), .e_i(q_e), .par_i(par_b), .byp_x_i(fifo_data_o),
                                       .byp_next_i(fifo_next),
-                                      .byp_relu_i(relu_q), .byp_y_o(byp_y), .a_v_o(pa_v), .a_idx_o(pa_idx), .a_data_o(pa_data),
+                                      .byp_relu_i(relu_b), .byp_y_o(byp_y), .a_v_o(pa_v), .a_idx_o(pa_idx), .a_data_o(pa_data),
                                       .b_v_o(pb_v), .b_idx_o(pb_idx), .b_data_o(pb_data), .c_v_o(pc_v), .c_idx_o(pc_idx), .c_data_o(pc_data));
 
   // ── bf16's fp32 tail for negative sigmoid past its Q set; its elements run beside the group, results parked until emit ──
@@ -323,21 +340,31 @@ module gpnae
   // (a context free, TAILU/st -> ready_o -> start -> take) and fanned out to every entry's enable, the bf16 block's 0.942 ns at
   // 5ed7e7c (G_TAIL.TAILU/st_reg -> tfq_word_reg). The front is valid whenever the one-entry stage was, so every start is unchanged.
   logic [DATA_WIDTH-1:0] ai_wd[ACT_IN_LAT];  // fifo_data_o beside act_in: ai_wd[ACT_IN_LAT-1] is ai_idx's word
-  logic [SW-1:0]         tfq_idx[K];
+  logic [SW:0]           tfq_idx[K];
   logic [DATA_WIDTH-1:0] tfq_word[K];
   logic [K:0]            tf_oh;  // one-hot of the queue's fill count
   logic                  tf_push;
   logic                  tq_v, tq1_v, tail_take;
   /* verilator lint_off UNUSEDSIGNAL */  // the tail's inputs: unread without it, and its |x| drops the sign
-  logic [SW-1:0]         tq_idx;
+  logic [SW:0]           tq_idx;
   logic [DATA_WIDTH-1:0] tq_word;
   /* verilator lint_on UNUSEDSIGNAL */
-  logic [SW-1:0]         tq1_idx;
+  logic [SW:0]           tq1_idx;
+  /* verilator lint_off UNUSEDSIGNAL */
+  logic                  tl_old;  // the half whose tail elements were pushed first among those pending (the older group's; the assertions')
+  /* verilator lint_on UNUSEDSIGNAL */
+  assign tl_old = oq_p0;
   logic [DATA_WIDTH-1:0] tq1_word;
   assign tf_push    = TAIL && ai_v && ai_kind == K_TAIL;
   assign tail_next  = tfq_idx[0];
   assign tail_start = tq_v && tail_ready;
   assign tail_take  = TAIL && !tf_oh[0] && !tq1_v;
+
+  // The front starts a group into the free half: a MAC group once the MAC's loading bank is free; a ReLU or linear group (no MAC, results
+  // at capture) only with the lane empty, so the back takes groups in start order; a group of another tier only with the bf16 tail idle
+  // (it holds its tier's set while busy).
+  assign fs_ok = !busy[fp] && (byp_c ? (busy == '0 && !rx_on && !mac_busy_any) : mac_ldy) &&
+                 (!TAIL || tier_i == tier_q || (!tail_busy && !tq_v && tf_oh[0]));
   always_ff @(posedge clk_i or negedge rstn_i)
     if (!rstn_i) begin
       tq_v  <= 1'b0;
@@ -354,7 +381,7 @@ module gpnae
     for (int d = 1; d < ACT_IN_LAT; d++) ai_wd[d] <= ai_wd[d-1];
     for (int e = 0; e < K; e++)
       if (tf_push && (tail_take ? tf_oh[e+1] : tf_oh[e])) begin
-        tfq_idx[e]  <= ai_idx;
+        tfq_idx[e]  <= {cp, ai_idx};
         tfq_word[e] <= ai_wd[ACT_IN_LAT-1];
       end else if (tail_take && e < K - 1) begin
         tfq_idx[e]  <= tfq_idx[(e < K - 1) ? e + 1 : e];
@@ -372,26 +399,27 @@ module gpnae
 `ifndef SYNTHESIS
   // The FIFO's head is the lowest pending element (the pick it replaces), and the FIFO holds exactly the pending ones.
   // As sized wires and loops, not casts inside the property (xsim misreads those: see a_rx_ahead).
-  logic [K-1:0] pend_oh, hd_oh;
-  logic [SW:0]  tf_cnt, pend_cnt;
+  logic [2*K-1:0] pend_oh, hd_oh;  // {half 1, half 0}
+  logic [SW+1:0]  tf_cnt, pend_cnt;
   always_comb begin
     tf_cnt = '0;
-    for (int ts = 0; ts <= K; ts++) if (tf_oh[ts]) tf_cnt = (SW + 1)'(ts);
+    for (int ts = 0; ts <= K; ts++) if (tf_oh[ts]) tf_cnt = (SW + 2)'(ts);
   end
   always_comb begin
     pend_oh  = '0;
     hd_oh    = '0;
     pend_cnt = '0;
-    for (int ts = K - 1; ts >= 0; ts--) if (tail_pend[ts]) pend_oh = '0 | (K'(1) << ts);
-    for (int ts = 0; ts < K; ts++) begin
-      hd_oh[ts] = (tfq_idx[0] == ts[SW-1:0]);
-      pend_cnt  = pend_cnt + {{SW{1'b0}}, tail_pend[ts]};
+    // The pending elements of the older half first: the queue holds them in push order (one half's group is captured before the other's).
+    for (int ts = 2 * K - 1; ts >= 0; ts--) if (tail_pend[(ts / K) ^ int'(tl_old)][ts % K]) pend_oh = '0 | ((2 * K)'(1) << ts);
+    for (int ts = 0; ts < 2 * K; ts++) begin
+      hd_oh[ts] = (tfq_idx[0] == {1'(ts / K) ^ tl_old, SW'(ts % K)});
+      pend_cnt  = pend_cnt + (SW + 2)'(tail_pend[ts / K][ts % K]);
     end
   end
   a_tail_fifo: assert property (@(posedge clk_i) disable iff (!rstn_i)
       tf_cnt == pend_cnt && $onehot(tf_oh) && (tf_oh[0] || pend_oh == hd_oh))
-    else $error("gpnae: a_tail_fifo: %0d in the queue (head %0d) against %0d pending (%h)", tf_cnt, tfq_idx[0], pend_cnt, tail_pend);
-  a_tail_word: assert property (@(posedge clk_i) disable iff (!rstn_i) tf_push |-> ai_wd[ACT_IN_LAT-1] == in_buf[ai_idx])
+    else $error("gpnae: a_tail_fifo: %0d in the queue (head %0d) against %0d pending (%h %h)", tf_cnt, tfq_idx[0], pend_cnt, tail_pend[1], tail_pend[0]);
+  a_tail_word: assert property (@(posedge clk_i) disable iff (!rstn_i) tf_push |-> ai_wd[ACT_IN_LAT-1] == in_buf[cp][ai_idx])
     else $error("gpnae: a_tail_word: the word beside act_in is not element %0d's captured word", ai_idx);
 `endif
 
@@ -400,7 +428,7 @@ module gpnae
     if (DATA_WIDTH != 16) begin : G_BAD_W
       $fatal(1, "gpnae: the fp32 tail narrows to bf16, not %0d bits", DATA_WIDTH);
     end
-    gpnae_tail #(.CONTEXTS(TAIL_CONTEXTS), .IW(SW)) TAILU (
+    gpnae_tail #(.CONTEXTS(TAIL_CONTEXTS), .IW(SW + 1)) TAILU (
         .clk_i   (clk_i),
         .rstn_i  (rstn_i),
         .start_i (tail_start),
@@ -417,10 +445,10 @@ module gpnae
 `ifndef SYNTHESIS
     // A tail result returns to an element of this group that is waiting for it, and was computed from that element's x.
     a_tail_pair: assert property (@(posedge clk_i) disable iff (!rstn_i)
-        tail_done |-> (tail_buf[tail_idx] && !tail_pend[tail_idx] && !trdy[tail_idx]
-                       && TAILU.x_out == {1'b0, in_buf[tail_idx][DATA_WIDTH-2:0], {(32 - DATA_WIDTH) {1'b0}}}))
+        tail_done |-> (tail_buf[tail_idx[SW]][tail_idx[SW-1:0]] && !tail_pend[tail_idx[SW]][tail_idx[SW-1:0]] && !trdy[tail_idx[SW]][tail_idx[SW-1:0]]
+                       && TAILU.x_out == {1'b0, in_buf[tail_idx[SW]][tail_idx[SW-1:0]][DATA_WIDTH-2:0], {(32 - DATA_WIDTH) {1'b0}}}))
       else $error("gpnae: a_tail_pair: tail result for element %0d (x %h) came from x %h, or it is not waiting for one", tail_idx,
-                  in_buf[tail_idx], TAILU.x_out);
+                  in_buf[tail_idx[SW]][tail_idx[SW-1:0]], TAILU.x_out);
 `endif
   end else begin : G_NO_TAIL
     /* verilator lint_off UNUSEDSIGNAL */
@@ -434,22 +462,23 @@ module gpnae
     assign unused_tset = tset;
   end
 
-  // rx_idx's next value, as the state register below loads it (a_rx_next checks the two agree), and the buffers' entries there: the
-  // entry act_in writes this edge, or the one already held. Entries rx_idx + 1 and + 2 are read from the pointer registers rx1 / rx2
-  // and slots 0 / 1 at fixed indices, so the decision (rx_rst, rx_adv) only selects among them at the last level.
-  logic rx_rst, rx_adv;
-  logic [8:0] rx_e0, rx_e1, rx_eh, rx_e1h, rx_e2;  // {n, under} of entries 0, 1, rx_idx, rx_idx + 1, rx_idx + 2, with act_in's write
-  assign rx_rst = (gstate == G_LDRAIN) && (drain_cnt == 4'(ACT_IN_LAT - 2));
-  assign rx_adv = (gstate == G_RUN || gstate == G_RECV) && mac_res_valid;
+  // The read-out: the MAC's results of the group in its queue's head, one a cycle into that half. rx_idx's next value, as the state
+  // register below loads it (a_rx_next checks the two agree), and the n / under entries at rx_idx and the two after it as registers:
+  // the receive only picks advance or hold at the last level (gstate -> rx_idx_n -> the 32:1 select -> n_rx was fp32's 1.008 ns at
+  // ee4faf2). The read-out starts two cycles after the MAC's drain_o, long after act_in wrote the group's entries, so nothing forwards.
+  // The read-out restarts the cycle after the MAC's drain_o: the group before puts its last result (and done) by then, into its own half.
+  logic rx_rst, rx_adv, drain_q;
+  logic rx_h;  // the half the reset reads: the MAC queue's head
+  always_ff @(posedge clk_i or negedge rstn_i)
+    if (!rstn_i) drain_q <= 1'b0;
+    else drain_q <= mac_drain;
+  assign rx_h   = mq_p0;
+  assign rx_rst = drain_q;
+  assign rx_adv = mac_res_valid;
   always_comb begin
     rx_idx_n = rx_idx;
-    if (rx_rst) rx_idx_n = '0;
     if (rx_adv) rx_idx_n = rx_idx + 1;
-    rx_e0  = (ai_v && ai_idx == '0) ? {ai_n, ai_under} : {n_buf[0], under_buf[0]};
-    rx_e1  = (ai_v && ai_idx == SW'(1)) ? {ai_n, ai_under} : {n_buf[SW'(1)], under_buf[SW'(1)]};
-    rx_eh  = (ai_v && ai_idx == rx_idx[SW-1:0]) ? {ai_n, ai_under} : {n_rx, under_rx};
-    rx_e1h = (ai_v && ai_idx == rx1) ? {ai_n, ai_under} : {n_rx1, under_rx1};
-    rx_e2  = (ai_v && ai_idx == rx2) ? {ai_n, ai_under} : {n_buf[rx2], under_buf[rx2]};
+    if (rx_rst) rx_idx_n = '0;  // with the group before's last result: the reset wins
   end
   always_ff @(posedge clk_i or negedge rstn_i)
     if (!rstn_i) begin
@@ -457,8 +486,8 @@ module gpnae
       rx1 <= SW'(1);
       rx2 <= SW'(2);
     end else begin
-      {n_rx, under_rx}   <= rx_rst ? rx_e0 : rx_adv ? rx_e1h : rx_eh;
-      {n_rx1, under_rx1} <= rx_rst ? rx_e1 : rx_adv ? rx_e2 : rx_e1h;
+      {n_rx, under_rx}   <= rx_rst ? {n_buf[rx_h][0], under_buf[rx_h][0]} : rx_adv ? {n_rx1, under_rx1} : {n_rx, under_rx};
+      {n_rx1, under_rx1} <= rx_rst ? {n_buf[rx_h][SW'(1)], under_buf[rx_h][SW'(1)]} : rx_adv ? {n_buf[rp][rx2], under_buf[rp][rx2]} : {n_rx1, under_rx1};
       if (rx_rst) begin
         rx1 <= SW'(1);
         rx2 <= SW'(2);
@@ -473,9 +502,9 @@ module gpnae
   a_rx_next: assert property (@(posedge clk_i) disable iff (!rstn_i) rx_idx == rx_idx_n_q)
     else $error("gpnae: a_rx_next: rx_idx %0d is not the %0d rx_idx_n predicted", rx_idx, rx_idx_n_q);
   a_rx_entry: assert property (@(posedge clk_i) disable iff (!rstn_i)
-      ((gstate == G_RUN || gstate == G_RECV) && mac_res_valid) |-> (n_rx == n_buf[rx_idx[SW-1:0]] && under_rx == under_buf[rx_idx[SW-1:0]]))
-    else $error("gpnae: a_rx_entry: n_rx/under_rx %h/%b differ from the buffers' %h/%b at rx_idx %0d", n_rx, under_rx,
-                n_buf[rx_idx[SW-1:0]], under_buf[rx_idx[SW-1:0]], rx_idx);
+      mac_res_valid |-> (n_rx == n_buf[rp][rx_idx[SW-1:0]] && under_rx == under_buf[rp][rx_idx[SW-1:0]]))
+    else $error("gpnae: a_rx_entry: n_rx/under_rx %h/%b differ from half %0d's %h/%b at rx_idx %0d", n_rx, under_rx, rp,
+                n_buf[rp][rx_idx[SW-1:0]], under_buf[rp][rx_idx[SW-1:0]], rx_idx);
   // The lookahead: the pointers are rx_idx + 1 and + 2 always, and n_rx1 / under_rx1 entry rx_idx + 1 while that element is in the group.
   // === in the entry compare: before act_in writes entry 1 of a reset buffer, the lookahead copies its X, and the mirror holds with X == X (4-state).
   // The expected pointers as sized wires: xsim misreads SW'(rx_idx + 1) inside the property (it fired on rx1 == 1 at rx_idx 32).
@@ -483,235 +512,303 @@ module gpnae
   logic          rx_past;  // rx_idx + 1 is past the group
   assign rx_p1   = rx_idx[SW-1:0] + 1'b1;
   assign rx_p2   = rx_idx[SW-1:0] + SW'(2);
-  assign rx_past = ({1'b0, rx_idx} + 1'b1) >= {1'b0, n_elems};
+  assign rx_past = ({1'b0, rx_idx} + 1'b1) > {1'b0, rx_last};
   a_rx_ahead: assert property (@(posedge clk_i) disable iff (!rstn_i)
       rx1 == rx_p1 && rx2 == rx_p2
-      && (!(gstate == G_RUN || gstate == G_RECV) || rx_past || (n_rx1 === n_buf[rx1] && under_rx1 === under_buf[rx1])))
+      && (!rx_on || rx_past || (n_rx1 === n_buf[rp][rx1] && under_rx1 === under_buf[rp][rx1])))
     else $error("gpnae: a_rx_ahead: rx1/rx2 %0d/%0d or n_rx1/under_rx1 %h/%b off at rx_idx %0d", rx1, rx2, n_rx1, under_rx1, rx_idx);
   // The group's last indices as registers.
-  a_emit_oh: assert property (@(posedge clk_i) disable iff (!rstn_i) gstate == G_EMIT |-> emit_oh == (K'(1) << emit_idx[SW-1:0]))
+  a_emit_oh: assert property (@(posedge clk_i) disable iff (!rstn_i) bstate == B_EMIT |-> emit_oh == (K'(1) << emit_idx[SW-1:0]))
     else $error("gpnae: a_emit_oh: emit_oh %h is not emit_idx %0d", emit_oh, emit_idx);
-  a_tail_stage: assert property (@(posedge clk_i) disable iff (!rstn_i) tq_v |-> (tail_buf[tq_idx] && !tail_pend[tq_idx] && !trdy[tq_idx]
-                                                                                    && tq_word == in_buf[tq_idx]))
+  a_tail_stage: assert property (@(posedge clk_i) disable iff (!rstn_i) tq_v |-> (tail_buf[tq_idx[SW]][tq_idx[SW-1:0]] && !tail_pend[tq_idx[SW]][tq_idx[SW-1:0]]
+                                                                                    && !trdy[tq_idx[SW]][tq_idx[SW-1:0]] && tq_word == in_buf[tq_idx[SW]][tq_idx[SW-1:0]]))
     else $error("gpnae: a_tail_stage: the staged tail element %0d is not one waiting for the tail, or its word moved", tq_idx);
   // The stage's second entry: only behind a front, waiting for the tail, after the front in index order, its word in place.
-  a_tail_stage1: assert property (@(posedge clk_i) disable iff (!rstn_i) tq1_v |-> (tq_v && tq1_idx > tq_idx && tail_buf[tq1_idx]
-                                                                                       && !tail_pend[tq1_idx] && !trdy[tq1_idx]
-                                                                                       && tq1_word == in_buf[tq1_idx]))
+  a_tail_stage1: assert property (@(posedge clk_i) disable iff (!rstn_i) tq1_v |-> (tq_v && (tq1_idx[SW] != tq_idx[SW] || tq1_idx > tq_idx)
+                                                                                       && tail_buf[tq1_idx[SW]][tq1_idx[SW-1:0]] && !tail_pend[tq1_idx[SW]][tq1_idx[SW-1:0]]
+                                                                                       && !trdy[tq1_idx[SW]][tq1_idx[SW-1:0]] && tq1_word == in_buf[tq1_idx[SW]][tq1_idx[SW-1:0]]))
     else $error("gpnae: a_tail_stage1: the stage's second entry %0d (front %0d, %b) is not one waiting behind it, or its word moved",
                 tq1_idx, tq_idx, tq_v);
   a_last_regs: assert property (@(posedge clk_i) disable iff (!rstn_i)
-      grp_last == grp_n - 1'b1 && (gstate == G_IDLE || gstate == G_CAP || gstate == G_NEXT || n_last == n_elems - 1'b1))
-    else $error("gpnae: a_last_regs: grp_last %0d (grp_n %0d) or n_last %0d (n_elems %0d) off", grp_last, grp_n, n_last, n_elems);
+      grp_last == grp_n - 1'b1 && (bstate == B_IDLE || n_last == nl_h[bp]))
+    else $error("gpnae: a_last_regs: grp_last %0d (grp_n %0d) or n_last %0d (half %0d's %0d) off", grp_last, grp_n, n_last, bp, nl_h[bp]);
+  // The halves: two groups at most, the MAC's queue and the back's order only hold halves in flight, the read-out writes a held half.
+  a_halves: assert property (@(posedge clk_i) disable iff (!rstn_i)
+      (!oq_v0 || busy[oq_p0]) && (!oq_v1 || (busy[oq_p1] && oq_p1 != oq_p0)) && (!mq_v0 || busy[mq_p0]) && (!rx_on || busy[rp])
+      && (!(bstate != B_IDLE) || busy[bp]) && (!oq_v1 || oq_v0) && (!mq_v1 || mq_v0))
+    else $error("gpnae: a_halves: the group queues name a free half (busy %b, order %b%b/%0d%0d, MAC %b%b/%0d%0d)", busy, oq_v0, oq_v1,
+                oq_p0, oq_p1, mq_v0, mq_v1, mq_p0, mq_p1);
 `endif
 
   // The emitting element's flags and words, an AND-OR on emit_oh.
   logic                  e_tail, e_trdy, e_rdy;
   logic [DATA_WIDTH-1:0] e_tres, e_res;
   always_comb begin
-    e_tail = TAIL && |(emit_oh & tail_buf);
-    e_trdy = |(emit_oh & trdy);
-    e_rdy  = |(emit_oh & res_rdy);
+    e_tail = TAIL && |(emit_oh & tail_buf[bp]);
+    e_trdy = |(emit_oh & trdy[bp]);
+    e_rdy  = |(emit_oh & res_rdy[bp]);
     e_tres = '0;
     e_res  = '0;
     for (int e = 0; e < K; e++) begin
-      e_tres |= {DATA_WIDTH{emit_oh[e]}} & tres_buf[e];
-      e_res  |= {DATA_WIDTH{emit_oh[e]}} & res_buf[e];
+      e_tres |= {DATA_WIDTH{emit_oh[e]}} & tres_buf[bp][e];
+      e_res  |= {DATA_WIDTH{emit_oh[e]}} & res_buf[bp][e];
     end
   end
 
+  // The back takes the oldest group once its results are complete (and, to emit, once K output credits are held: no put waits mid-group).
+  // A group's results complete as the MAC's read-out ends (mac_done, half rp) or as a bypass group's last word is captured (half cp); the
+  // back takes it on that pulse, as the one-group lane went to its post or emit, so a lone group's cycles are unchanged.
+  logic b_take, c_byp;
+  assign c_byp     = cap_now && byp_h[cp] && (ld_idx == grp_last);
+  assign b_take    = (bstate == B_IDLE) && oq_v0 && (rdy[oq_p0] || (mac_done && rp == oq_p0) || (c_byp && cp == oq_p0)) &&
+                     (int'(out_cnt) >= K + int'(res_put));  // a put now spends its credit
+  assign b_go_post = b_take && !byp_h[oq_p0];
+
   always_ff @(posedge clk_i or negedge rstn_i) begin
     if (!rstn_i) begin
-      gstate     <= G_IDLE;
-      n_elems    <= '0;
+      fstate     <= F_IDLE;
+      bstate     <= B_IDLE;
+      fp         <= 1'b0;
+      cp         <= 1'b0;
+      busy       <= '0;
+      rdy        <= '0;
+      {mq_v0, mq_v1, mq_p0, mq_p1} <= '0;
+      {oq_v0, oq_v1, oq_p0, oq_p1} <= '0;
+      rp         <= 1'b0;
+      bp         <= 1'b0;
+      rx_on      <= 1'b0;
+      rx_last    <= '0;
       n_last     <= '1;
       grp_last   <= '1;
       ld_idx     <= '0;
       rx_idx     <= '0;
       iss_idx    <= '0;
       emit_idx   <= '0;
-      emit_oh  <= K'(1);
+      emit_oh    <= K'(1);
       pop_idx    <= '0;
       grp_n      <= '0;
       cap_v      <= '0;
       drain_cnt  <= '0;
+      bdrain     <= '0;
       mac_start  <= 1'b0;
       fifo_rd_en <= 1'b0;
       res_put    <= 1'b0;
       res_data   <= '0;
-      res_rdy    <= '0;
-      tail_buf   <= '0;
-      tail_pend  <= '0;
-      trdy       <= '0;
-      has_exp    <= 1'b0;
+      res_rdy    <= '{default: '0};
+      tail_buf   <= '{default: '0};
+      tail_pend  <= '{default: '0};
+      trdy       <= '{default: '0};
+      has_exp    <= '0;
       fn_q       <= '0;
       tier_q     <= '0;
       par_q      <= '0;
-      byp_q      <= 1'b0;
-      relu_q     <= 1'b0;
+      fn_h       <= '{default: '0};
+      par_h      <= '{default: '0};
+      byp_h      <= '0;
+      relu_h     <= '0;
+      nl_h       <= '{default: '0};
+      fn_b       <= '0;
+      par_b      <= '0;
+      relu_b     <= 1'b0;
     end else begin
       mac_start  <= 1'b0;
       fifo_rd_en <= 1'b0;
       res_put    <= 1'b0;
 
-      // Post results land in res_buf out of order; emit takes them in order.
-      if (pa_v) res_rdy[pa_idx] <= 1'b1;
-      if (pb_v) res_rdy[pb_idx] <= 1'b1;
-      if (pc_v) res_rdy[pc_idx] <= 1'b1;
+      // Post results land in the back's half out of order; emit takes them in order.
+      if (pa_v) res_rdy[bp][pa_idx] <= 1'b1;
+      if (pb_v) res_rdy[bp][pb_idx] <= 1'b1;
+      if (pc_v) res_rdy[bp][pc_idx] <= 1'b1;
 
-      // Classified elements: tail elements wait for a context; an exp element asks for the second pass.
+      // Classified elements (the front's group): tail elements wait for a context; an exp element asks for the second pass.
       if (ai_v) begin
         if (TAIL && ai_kind == K_TAIL) begin
-          tail_buf[ai_idx]  <= 1'b1;
-          tail_pend[ai_idx] <= 1'b1;
+          tail_buf[cp][ai_idx]  <= 1'b1;
+          tail_pend[cp][ai_idx] <= 1'b1;
         end
-        if (EXP_PASS && ai_kind == K_EXP) has_exp <= 1'b1;
+        if (EXP_PASS && ai_kind == K_EXP) has_exp[cp] <= 1'b1;
       end
-      if (tail_take) tail_pend[tail_next] <= 1'b0;  // into the stage
-      if (tail_done) trdy[tail_idx] <= 1'b1;
+      if (tail_take) tail_pend[tail_next[SW]][tail_next[SW-1:0]] <= 1'b0;  // into the stage
+      if (tail_done) trdy[tail_idx[SW]][tail_idx[SW-1:0]] <= 1'b1;
 
-      case (gstate)
-        G_IDLE: begin
-          ld_idx  <= '0;
-          pop_idx <= '0;
-          if (grp_go) begin
-            // The FIFO reports its own occupancy, so the whole group is popped back to back; in set mode it takes whole sets.
-            grp_n    <= SET_MODE ? grp_words[SW:0] : (fifo_count > K[ADDR_LINES:0]) ? K[SW:0] : fifo_count[SW:0];
-            grp_last <= (SET_MODE ? grp_words[SW:0] : (fifo_count > K[ADDR_LINES:0]) ? K[SW:0] : fifo_count[SW:0]) - 1'b1;
-            fn_q   <= fn_c;
-            tier_q <= tier_i;
-            par_q  <= par_i;
-            byp_q  <= byp_c;
-            relu_q <= relu_c;
-            gstate <= G_CAP;
-          end
+      // ── the front ──
+      if ((fstate == F_IDLE || fstate == F_NEXT) && grp_go) begin
+        // A group starts into half fp. The FIFO reports its own occupancy, so the whole group is popped back to back; in set mode it
+        // takes whole sets.
+        ld_idx   <= '0;
+        pop_idx  <= '0;
+        cap_v    <= '0;
+        grp_n    <= SET_MODE ? grp_words[SW:0] : (fifo_count > K[ADDR_LINES:0]) ? K[SW:0] : fifo_count[SW:0];
+        grp_last <= (SET_MODE ? grp_words[SW:0] : (fifo_count > K[ADDR_LINES:0]) ? K[SW:0] : fifo_count[SW:0]) - 1'b1;
+        fn_q     <= fn_c;
+        tier_q   <= tier_i;
+        par_q    <= par_i;
+        fn_h[fp]   <= fn_c;
+        par_h[fp]  <= par_i;
+        byp_h[fp]  <= byp_c;
+        relu_h[fp] <= relu_c;
+        res_rdy[fp] <= '0;
+        rdy[fp]    <= 1'b0;
+        busy[fp]   <= 1'b1;
+        has_exp[fp] <= 1'b0;
+        cp         <= fp;
+        fp         <= !fp;
+        if (byp_c) begin  // the lane is empty: the back's words serve the bypass at capture (post's byp_y), and it emits from this half
+          fn_b   <= fn_c;
+          par_b  <= par_i;
+          relu_b <= relu_c;
         end
-
-        // One pop per cycle; captures trail by CAP_LAG; each non-bypass capture enters the input stage.
-        G_CAP: begin
-          if (pop_idx < grp_n) begin
-            fifo_rd_en <= 1'b1;
-            pop_idx    <= pop_idx + 1;
+        fstate   <= F_CAP;
+      end else begin
+        case (fstate)
+          F_IDLE: begin
+            ld_idx  <= '0;
+            pop_idx <= '0;
           end
-          cap_v <= {cap_v[CAP_LAG-2:0], (pop_idx < grp_n)};
-          if (cap_v[CAP_LAG-1]) begin
-            tail_buf[ld_idx[SW-1:0]]  <= 1'b0;
-            tail_pend[ld_idx[SW-1:0]] <= 1'b0;
-            trdy[ld_idx[SW-1:0]]      <= 1'b0;
-            ld_idx                    <= ld_idx + 1;
-            if (ld_idx == '0) has_exp <= 1'b0;
-            if (byp_q) res_rdy[ld_idx[SW-1:0]] <= 1'b1;  // ReLU and linear are ready at capture
-            if (ld_idx == grp_last) begin
-              n_elems   <= grp_n;
-              n_last    <= grp_last;
-              iss_idx   <= '0;
-              drain_cnt <= '0;
-              emit_idx  <= '0;
-              emit_oh <= K'(1);
-              gstate    <= byp_q ? G_EMIT : G_LDRAIN;
+          // One pop per cycle; captures trail by CAP_LAG; each non-bypass capture enters the input stage.
+          F_CAP: begin
+            if (pop_idx < grp_n) begin
+              fifo_rd_en <= 1'b1;
+              pop_idx    <= pop_idx + 1;
             end
-          end
-        end
-
-        // The last element reaches the MAC ACT_IN_LAT cycles after its capture; the start rides with that load.
-        G_LDRAIN: begin
-          if (drain_cnt == 4'(ACT_IN_LAT - 2)) begin
-            mac_start <= 1'b1;
-            rx_idx    <= '0;
-            gstate    <= G_RUN;
-          end else begin
-            drain_cnt <= drain_cnt + 1;
-          end
-        end
-
-        G_RUN: begin
-          if (mac_res_valid) begin
-            rx_idx <= rx_idx + 1;
-            gstate <= G_RECV;
-          end
-          // A one-element group: barrel_mac's only result and its done_o arrive together.
-          if (mac_done) begin
-            iss_idx  <= '0;
-            emit_idx <= '0;
-            emit_oh <= K'(1);
-            res_rdy  <= '0;
-            gstate   <= G_POST;
-          end
-        end
-
-        G_RECV: begin
-          if (mac_res_valid) rx_idx <= rx_idx + 1;
-          if (mac_done) begin
-            iss_idx  <= '0;
-            emit_idx <= '0;
-            emit_oh <= K'(1);
-            res_rdy  <= '0;
-            gstate   <= G_POST;
-          end
-        end
-
-        // One post issue per cycle; results land in res_buf out of order.
-        G_POST: begin
-          if (iss_idx == n_last) begin  // idx + 1 == n_elems ahead of gstate and emit_idx was fp32's 1.08 ns; n_elems - 1 too, at ee4faf2
-            iss_idx   <= '0;
-            drain_cnt <= '0;
-            gstate    <= (EXP_PASS && has_exp) ? G_XWAIT : G_EMIT;
-          end else iss_idx <= iss_idx + 1;
-        end
-
-        // fp32: the first pass's 1 - E is back before the second pass reads it.
-        G_XWAIT: begin
-          if (drain_cnt == 4'(AL + 1)) gstate <= G_POST2;
-          else drain_cnt <= drain_cnt + 1;
-        end
-
-        G_POST2: begin
-          if (iss_idx == n_last) gstate <= G_EMIT;
-          else iss_idx <= iss_idx + 1;
-        end
-
-        // Retire in index order, one put per element in sequence.
-        G_EMIT: begin
-          if (e_tail) begin
-            if (e_trdy) begin
-              res_data <= e_tres;
-              res_put  <= 1'b1;
-              if (emit_idx == n_last) gstate <= G_NEXT;
-              else begin
-                emit_idx <= emit_idx + 1;
-                emit_oh  <= {emit_oh[K-2:0], emit_oh[K-1]};
+            cap_v <= {cap_v[CAP_LAG-2:0], (pop_idx < grp_n)};
+            if (cap_v[CAP_LAG-1]) begin
+              tail_buf[cp][ld_idx[SW-1:0]]  <= 1'b0;
+              tail_pend[cp][ld_idx[SW-1:0]] <= 1'b0;
+              trdy[cp][ld_idx[SW-1:0]]      <= 1'b0;
+              ld_idx                        <= ld_idx + 1;
+              if (byp_h[cp]) res_rdy[cp][ld_idx[SW-1:0]] <= 1'b1;  // ReLU and linear are ready at capture
+              if (ld_idx == grp_last) begin
+                nl_h[cp]  <= grp_last;
+                drain_cnt <= '0;
+                if (byp_h[cp]) begin
+                  rdy[cp] <= 1'b1;
+                  fstate  <= F_NEXT;
+                end else fstate <= F_LDRAIN;
               end
             end
-          end else if (e_rdy) begin
-            res_data <= e_res;
+          end
+          // The last element reaches the MAC ACT_IN_LAT cycles after its capture; the start rides with that load (held by the MAC while
+          // the group before runs). The group joins the MAC's queue for its read-out.
+          F_LDRAIN: begin
+            if (drain_cnt == 4'(ACT_IN_LAT - 2)) begin
+              mac_start <= 1'b1;
+              fstate    <= F_NEXT;
+            end else drain_cnt <= drain_cnt + 1;
+          end
+          // Waits here while the next group cannot start (no half or MAC bank free, or no output credits in the old flow).
+          F_NEXT: begin
+            ld_idx  <= '0;
+            pop_idx <= '0;
+            cap_v   <= '0;
+            grp_n   <= SET_MODE ? grp_words[SW:0] : (fifo_count > K[ADDR_LINES:0]) ? K[SW:0] : fifo_count[SW:0];
+            grp_last <= (SET_MODE ? grp_words[SW:0] : (fifo_count > K[ADDR_LINES:0]) ? K[SW:0] : fifo_count[SW:0]) - 1'b1;
+            if (SET_MODE ? !grp_go : (fifo_count == '0)) fstate <= F_IDLE;  // set mode: F_IDLE starts a group alike
+          end
+          default: fstate <= F_IDLE;
+        endcase
+      end
+
+      // ── the queues: every group in start order (for the back), the MAC's in start order (for the read-out) ──
+      begin : QUEUES
+        logic f_go, m_go, b_done, r_go;
+        f_go   = (fstate == F_IDLE || fstate == F_NEXT) && grp_go;
+        m_go   = (fstate == F_LDRAIN) && (drain_cnt == 4'(ACT_IN_LAT - 2));
+        r_go   = rx_rst;
+        b_done = (bstate == B_EMIT) && (e_tail ? e_trdy : e_rdy) && (emit_idx == n_last);
+        // The order queue: push at the front's start, pop when the back puts the group's last result.
+        if (b_done) begin
+          oq_v0 <= oq_v1 || f_go;
+          oq_p0 <= oq_v1 ? oq_p1 : fp;
+          oq_v1 <= oq_v1 && f_go;
+          oq_p1 <= fp;
+        end else if (f_go) begin
+          if (!oq_v0) begin
+            oq_v0 <= 1'b1;
+            oq_p0 <= fp;
+          end else begin
+            oq_v1 <= 1'b1;
+            oq_p1 <= fp;
+          end
+        end
+        // The MAC queue: push at the start, pop as its read-out begins (drain_o).
+        if (r_go) begin
+          mq_v0 <= mq_v1 || m_go;
+          mq_p0 <= mq_v1 ? mq_p1 : cp;
+          mq_v1 <= mq_v1 && m_go;
+          mq_p1 <= cp;
+        end else if (m_go) begin
+          if (!mq_v0) begin
+            mq_v0 <= 1'b1;
+            mq_p0 <= cp;
+          end else begin
+            mq_v1 <= 1'b1;
+            mq_p1 <= cp;
+          end
+        end
+      end
+
+      // ── the read-out: the MAC's results of its oldest group into that half (the group before's done may come in the same cycle) ──
+      if (mac_done) begin
+        rx_on   <= 1'b0;
+        rdy[rp] <= 1'b1;
+      end
+      if (rx_rst) begin
+        rp      <= mq_p0;
+        rx_on   <= 1'b1;
+        rx_idx  <= '0;
+        rx_last <= nl_h[mq_p0];
+      end else if (mac_res_valid) rx_idx <= rx_idx + 1;
+
+      // ── the back ──
+      case (bstate)
+        B_IDLE: begin
+          if (b_take) begin
+            bp       <= oq_p0;
+            n_last   <= nl_h[oq_p0];
+            iss_idx  <= '0;
+            bdrain   <= '0;
+            emit_idx <= '0;
+            emit_oh  <= K'(1);
+            fn_b     <= fn_h[oq_p0];
+            par_b    <= par_h[oq_p0];
+            relu_b   <= relu_h[oq_p0];
+            bstate   <= byp_h[oq_p0] ? B_EMIT : B_POST;
+          end
+        end
+        // One post issue per cycle; results land in res_buf out of order.
+        B_POST: begin
+          if (iss_idx == n_last) begin  // idx + 1 == n_elems ahead of gstate and emit_idx was fp32's 1.08 ns; n_elems - 1 too, at ee4faf2
+            iss_idx <= '0;
+            bdrain  <= '0;
+            bstate  <= (EXP_PASS && has_exp[bp]) ? B_XWAIT : B_EMIT;
+          end else iss_idx <= iss_idx + 1;
+        end
+        // fp32: the first pass's 1 - E is back before the second pass reads it.
+        B_XWAIT: begin
+          if (bdrain == 4'(AL + 1)) bstate <= B_POST2;
+          else bdrain <= bdrain + 1;
+        end
+        B_POST2: begin
+          if (iss_idx == n_last) bstate <= B_EMIT;
+          else iss_idx <= iss_idx + 1;
+        end
+        // Retire in index order, one put per element in sequence; the last frees the half.
+        B_EMIT: begin
+          if (e_tail ? e_trdy : e_rdy) begin
+            res_data <= e_tail ? e_tres : e_res;
             res_put  <= 1'b1;
-            if (emit_idx == n_last) gstate <= G_NEXT;
-            else begin
+            if (emit_idx == n_last) begin
+              busy[bp] <= 1'b0;
+              rdy[bp]  <= 1'b0;
+              bstate   <= B_IDLE;
+            end else begin
               emit_idx <= emit_idx + 1;
               emit_oh  <= {emit_oh[K-2:0], emit_oh[K-1]};
             end
           end
         end
-
-        // Waits here while queued words lack K output credits.
-        G_NEXT: begin
-          ld_idx  <= '0;
-          pop_idx <= '0;
-          cap_v   <= '0;
-          grp_n   <= SET_MODE ? grp_words[SW:0] : (fifo_count > K[ADDR_LINES:0]) ? K[SW:0] : fifo_count[SW:0];
-          grp_last <= (SET_MODE ? grp_words[SW:0] : (fifo_count > K[ADDR_LINES:0]) ? K[SW:0] : fifo_count[SW:0]) - 1'b1;
-          if (SET_MODE ? !grp_go : (fifo_count == '0)) gstate <= G_IDLE;  // set mode: G_IDLE starts a group alike
-          else if (grp_go) begin
-            fn_q   <= fn_c;
-            tier_q <= tier_i;
-            par_q  <= par_i;
-            byp_q  <= byp_c;
-            relu_q <= relu_c;
-            gstate <= G_CAP;
-          end
-        end
-
-        default: gstate <= G_IDLE;
+        default: bstate <= B_IDLE;
       endcase
     end
   end
@@ -719,36 +816,36 @@ module gpnae
   // Data: buffers loaded beside the control above and never reset (D-8).
   always_ff @(posedge clk_i) begin
     if (cap_now) begin
-      in_buf[ld_idx[SW-1:0]] <= fifo_data_o;
-      if (byp_q) res_buf[ld_idx[SW-1:0]] <= byp_y;
+      in_buf[cp][ld_idx[SW-1:0]] <= fifo_data_o;
+      if (byp_h[cp]) res_buf[cp][ld_idx[SW-1:0]] <= byp_y;
     end
     if (ai_v) begin
-      kind_buf[ai_idx]  <= ai_kind;
-      neg_buf[ai_idx]   <= ai_neg;
-      under_buf[ai_idx] <= ai_under;
-      n_buf[ai_idx]     <= ai_n;
-      aux_buf[ai_idx]   <= ai_aux;
+      kind_buf[cp][ai_idx]  <= ai_kind;
+      neg_buf[cp][ai_idx]   <= ai_neg;
+      under_buf[cp][ai_idx] <= ai_under;
+      n_buf[cp][ai_idx]     <= ai_n;
+      aux_buf[cp][ai_idx]   <= ai_aux;
     end
-    if ((gstate == G_RUN || gstate == G_RECV) && mac_res_valid) begin
-      pol_buf[rx_idx[SW-1:0]] <= mac_res;
-      e_buf[rx_idx[SW-1:0]]   <= exp_scale(mac_res, n_rx, under_rx);  // n and under land first, from act_in
+    if (mac_res_valid) begin
+      pol_buf[rp][rx_idx[SW-1:0]] <= mac_res;
+      e_buf[rp][rx_idx[SW-1:0]]   <= exp_scale(mac_res, n_rx, under_rx);  // n and under were written at capture
     end
-    if (pa_v) res_buf[pa_idx] <= pa_data;
-    if (pb_v) res_buf[pb_idx] <= pb_data;
-    if (pc_v) res_buf[pc_idx] <= pc_data;
-    if (tail_done) tres_buf[tail_idx] <= tail_res;
+    if (pa_v) res_buf[bp][pa_idx] <= pa_data;
+    if (pb_v) res_buf[bp][pb_idx] <= pb_data;
+    if (pc_v) res_buf[bp][pc_idx] <= pc_data;
+    if (tail_done) tres_buf[tail_idx[SW]][tail_idx[SW-1:0]] <= tail_res;
   end
 
   // The load interlock: a group in flight reads the memory every cycle, so a write lands only while the lane holds no element.
-  assign lane_idle = (gstate == G_IDLE) && (fifo_count == '0) && !tail_busy && !tq_v && coef_rdy;  // tq1_v only with tq_v; no write
+  assign lane_idle = (fstate == F_IDLE) && (busy == '0) && (fifo_count == '0) && !tail_busy && !tq_v && coef_rdy;  // tq1_v only with tq_v; no write
   // reaches the memory while its reset reload runs
   assign coef_we   = coef_wr_i && lane_idle;  // decided now, written at the next edge
   assign idle_o    = lane_idle;
 
 `ifndef SYNTHESIS
   // The post prefetch: every issue, either pass, carries the issuing element's own words.
-  a_post_prefetch: assert property (@(posedge clk_i) disable iff (!rstn_i) (gstate == G_POST || gstate == G_POST2) |->
-      q_kind == kind_buf[pi] && q_neg == neg_buf[pi] && q_in == in_buf[pi] && q_aux == aux_buf[pi] && q_pol == pol_buf[pi] && (!EXP_PASS || q_e == e_buf[pi]))
+  a_post_prefetch: assert property (@(posedge clk_i) disable iff (!rstn_i) (bstate == B_POST || bstate == B_POST2) |->
+      q_kind == kind_buf[bp][pi] && q_neg == neg_buf[bp][pi] && q_in == in_buf[bp][pi] && q_aux == aux_buf[bp][pi] && q_pol == pol_buf[bp][pi] && (!EXP_PASS || q_e == e_buf[bp][pi]))
     else $error("gpnae: a_post_prefetch: element %0d issued with prefetched words that are not its own", pi);
   // No write reaches the memory while the lane holds an element. Both terms are registered.
   logic we_seen, idle_seen;
@@ -779,7 +876,7 @@ module gpnae
   // A group's tier is one of the three.
   always_ff @(posedge clk_i or negedge rstn_i)
     if (!rstn_i) start_seen <= 1'b0;
-    else start_seen <= (gstate == G_IDLE || gstate == G_NEXT) && grp_go;
+    else start_seen <= (fstate == F_IDLE || fstate == F_NEXT) && grp_go;
   // The kinds the gating above ignores never occur in a format that does not build their path.
   a_kind_format: assert property (@(posedge clk_i) disable iff (!rstn_i) ai_v |-> ((TAIL || ai_kind != K_TAIL) && (EXP_PASS || ai_kind != K_EXP)))
     else $error("gpnae: a_kind_format: element %0d has kind %0d, whose path this build does not have", $sampled(ai_idx), $sampled(ai_kind));
