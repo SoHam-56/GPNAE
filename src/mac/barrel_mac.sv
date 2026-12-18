@@ -140,7 +140,8 @@ module barrel_mac #(
   assign drained    = (state == DRAIN) && (int'(drain_cnt) == LOOP + 1);
   assign drain_o    = drained;
   // A start from LOAD runs the loading bank; a held start runs the other bank as soon as the run has drained and the read-out is free.
-  assign go      = ((state == LOAD) && start_i && (nl[rb] != '0 || ld_valid_i)) || (drained && st_pend);
+  // A start on the drain cycle itself runs as a held one: latched there, it would find LOAD next cycle with no start_i (a hang).
+  assign go      = ((state == LOAD) && start_i && (nl[rb] != '0 || ld_valid_i)) || (drained && (st_pend || start_i));
   assign go_bank = (state == LOAD) ? rb : !rb;
 
   assign busy_o = (state != LOAD) || em_on;
@@ -289,6 +290,8 @@ module barrel_mac #(
   a_load_room: assert property (@(posedge clk_i) disable iff (!rstn_i) ld_valid_i |-> (ld_ready_o && int'(nl[lb]) < K))
     else $error("barrel_mac: a_load_room: a load into bank %0d while its results are read out, or into a full group (%0d slots)", lb, nl[lb]);
   // A held start has a loaded bank behind it, and only one is held; the read-out is free whenever a group drains (a run outlasts it).
+  a_pend_load: assert property (@(posedge clk_i) disable iff (!rstn_i) state == LOAD |-> !st_pend)
+    else $error("barrel_mac: a_pend_load: a held start waits in LOAD, where nothing runs it");
   a_start_held: assert property (@(posedge clk_i) disable iff (!rstn_i) start_i && state != LOAD |-> !st_pend && (nl[!rb] != '0 || ld_valid_i))
     else $error("barrel_mac: a_start_held: a start while busy with %0d slots loaded in the next bank, or a second held start", nl[!rb]);
   a_readout_free: assert property (@(posedge clk_i) disable iff (!rstn_i) drained |-> (!em_on || emit_idx == em_last))

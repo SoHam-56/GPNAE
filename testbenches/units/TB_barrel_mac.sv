@@ -38,7 +38,7 @@ module TB_barrel_mac;
   barrel_mac #(.K(K), .COEF_ADDR_W(AW)) dut (
       .clk_i(clk), .rstn_i(rstn), .ld_valid_i(ld_valid), .ld_data_i(ld_data), .ld_base_i(ld_base), .ld_deg_i(ld_deg), .ld_frac_i(ld_frac),
       .start_i(start), .coeff_addr_o(caddr), .coeff_data_i(cdata), .res_valid_o(res_valid), .res_data_o(res_data), .busy_o(busy),
-      .done_o(done), .ld_ready_o(ld_ready)
+      .done_o(done), .ld_ready_o(ld_ready), .drain_o()
   );
 
   always #5 clk = ~clk;
@@ -150,6 +150,47 @@ module TB_barrel_mac;
       cyc_b2b = int'(($time - t0) / 10);
       $display("TB_barrel_mac %s: %0d groups one at a time %0d cycles, back to back %0d cycles (x%0.2f)", FMT, NG, cyc_seq, cyc_b2b,
                real'(cyc_seq) / real'(cyc_b2b));
+    end
+    begin : DRAIN_SYNC
+      // Every start on the cycle the running group drains (or at once with nothing running): the start a held one replaces, the corner
+      // where a start latched as held would find LOAD with no start to run it.
+      int gl, il, gr, ir, hits;
+      repeat (4) tick();
+      gl = 0; il = 0; gr = 0; ir = 0; hits = 0; guard = 0;
+      while (gr < NG && guard < NG * 2000) begin
+        ld_valid = 1'b0;
+        start    = 1'b0;
+        if (gl < NG && ld_ready) begin
+          if (il < int'(hdr[gl])) begin
+            ld_valid = 1'b1;
+            {ld_frac, ld_deg, ld_base, ld_data} = {slot[gl*K+il][W+13:W+12], slot[gl*K+il][W+11:W+8], slot[gl*K+il][W+6:W], slot[gl*K+il][W-1:0]};
+            il++;
+          end else if (dut.drained || int'(dut.state) == 0) begin  // LOAD: nothing running
+            hits += int'(dut.drained);
+            start = 1'b1;
+            gl++;
+            il = 0;
+          end
+        end
+        tick();
+        guard++;
+        if (res_valid) begin
+          if (res_data !== want[gr*K+ir]) begin
+            errs++;
+            if (shown++ < 20) $display("[FAIL] drain-cycle starts: group %0d slot %0d: got %h, want %h", gr, ir, res_data, want[gr*K+ir]);
+          end
+          if (ir == int'(hdr[gr]) - 1) begin
+            gr++;
+            ir = 0;
+          end else ir++;
+        end
+      end
+      ld_valid = 1'b0;
+      start    = 1'b0;
+      if (gr != NG || hits == 0) begin
+        errs++;
+        $display("[FAIL] drain-cycle starts: %0d of %0d groups returned, %0d starts on a drain cycle", gr, NG, hits);
+      end else $display("TB_barrel_mac %s: drain-cycle starts: %0d of %0d groups started on the drain cycle", FMT, hits, NG);
     end
     $display("TB_barrel_mac %s: %0d groups, %0d errors", FMT, NG, errs);
     $display("RESULT: %s", errs == 0 ? "PASSED" : "FAILED");
