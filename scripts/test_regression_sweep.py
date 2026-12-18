@@ -21,9 +21,10 @@ def test_points():
     assert reg.SPEC.points(False, ["fp32", "bf16", "int8"]) == once + per("fp32") + per("bf16") + per("int8")
     assert reg.SPEC.points(True, ["bf16"]) == once + per("bf16") and reg.SPEC.points(False, []) == []
     assert reg.RUNS == ("lint", "barrel-mac", "lane-t0", "lane-t1", "lane-t2", "held-t0", "held-t1", "held-t2", "protocol", "load", "cycles", "fault-load",
-                        "fault-tier") and "bf16/held-t0" not in reg.SPEC.points(False, ["bf16"])
+                        "fault-tier", "stream-early") and "bf16/held-t0" not in reg.SPEC.points(False, ["bf16"])
+    assert "int8/stream-early" in reg.SPEC.points(False, ["int8"]) and "fp32/stream-early" not in reg.SPEC.points(False, ["fp32"])  # int8's stream
     assert reg.SPEC.reported == frozenset()  # nothing is reported only
-    for bad in ("bf16/held-t0", "fp16/lane-t0", "int8/lane-t3", "fp32/taylor", "fp32/lane", "bf16/N8_T2/lane-t0", "nosuch"):
+    for bad in ("bf16/held-t0", "fp16/lane-t0", "int8/lane-t3", "fp32/taylor", "fp32/lane", "bf16/N8_T2/lane-t0", "nosuch", "bf16/stream-early"):
         try:
             reg.SPEC.parse(bad)
         except ValueError:
