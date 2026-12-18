@@ -11,7 +11,10 @@ module lane_link #(
     // K / SET_WORDS of them, so one barrel group may run several sets and never part of one; it starts once JOIN sets are queued, or with
     // one when flush_i asks. SET_WORDS 0 (or > K): a group starts on a set's last put and takes what is queued, as before.
     parameter int SET_WORDS  = 0,
-    parameter int JOIN       = 1
+    parameter int JOIN       = 1,
+    // 1: from idle a group also starts with K words waiting, before the set's last word (a set longer than the FIFO streams in; N64 and
+    // beyond, Soham 2026-11-24); 0: only on the last word, as before
+    parameter bit EARLY_START = 1'b0
 ) (
     input logic clk_i,
     input logic rstn_i,
@@ -42,6 +45,9 @@ module lane_link #(
   // Output link: the credits held.
   logic [OCW-1:0] out_cnt;
 
+  if (EARLY_START && K > (1 << ADDR_LINES)) begin : G_BAD_EARLY  // a full group must fit the FIFO, or no early start could happen
+    $fatal(1, "lane_link: EARLY_START needs K %0d at most the FIFO's %0d words", K, 1 << ADDR_LINES);
+  end
   if (OUT_MAX < K) begin : G_BAD_OUT_MAX
     $fatal(1, "lane_link: OUT_MAX %0d is below K %0d, so no group could start", OUT_MAX, K);
   end
@@ -77,8 +83,9 @@ module lane_link #(
     assign grp_go_o    = out_ok_o && (idle_i || next_i) && ((int'(sets_q) >= JOIN) || (flush_i && sets_q != '0));
     assign grp_words_o = (ADDR_LINES + 1)'(int'(take) * SET_WORDS);
   end else begin : G_LEGACY
-    // A set waits in the FIFO for its last put; G_NEXT then takes whatever is queued.
-    assign grp_go_o    = (fifo_count_i != '0) && out_ok_o && ((idle_i && last_pend) || next_i);
+    // A set waits in the FIFO for its last put (or, EARLY_START, for a full group of K: a set longer than the FIFO streams in, N64 and
+    // beyond); G_NEXT then takes whatever is queued.
+    assign grp_go_o    = (fifo_count_i != '0) && out_ok_o && ((idle_i && (last_pend || (EARLY_START && int'(fifo_count_i) >= K))) || next_i);
     assign grp_words_o = '0;
     logic unused_set;  // the set-mode inputs and state, read only there
     assign unused_set = flush_i ^ (^take);

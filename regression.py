@@ -189,6 +189,11 @@ STREAM_POLY = ((0, 20), (0, 17), (0, 1), (0, 16), (2, 16), (2, 16), (2, 5), (1, 
 STREAM_BYP = ((0, 20), (0, 17), (0, 1), (0, 16), (2, 8), (1, 16), (1, 5), (1, 1), (1, 32), (0, 32), (1, 2), (0, 16),
               (2, 1))  # ReLU and linear emit soon after capture, so a busy group is at most 8
 S_IDLE, S_NEXT = 0, 9  # gpnae's G_IDLE and G_NEXT encodings
+# EARLY_START (lane_link: a group also starts with K words waiting): stream-early builds it and appends sets longer than the FIFO, which
+# only stream in with it; a busy set of 40 too. The bypass codes take the plain long sets (their busy groups stay within 8).
+EARLY = False
+STREAM_LONG = ((0, 33), (0, 64), (0, 128), (2, 40))
+STREAM_LONG_BYP = ((0, 33), (0, 64), (0, 128))
 _K = re.search(r"parameter int\s+K\s*=\s*(\d+)", open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "src", "lane", "gpnae.sv")).read())
 if not _K:
     raise RuntimeError("regression.py: gpnae's K not found in src/lane/gpnae.sv")
@@ -332,7 +337,7 @@ def write_stream_int8(lane, rng, tier):
     segs += [(cw, gm.int8_params(tc, 3), tc) for cw in (0, 6, 7)]  # every other control word runs tanh
     seg_l, grp_l, bnd, q_all, y_all, funcs, quants = [], [], [], [], [], [], []
     for cw, p, case in segs:
-        script = STREAM_BYP if cw in (4, 5) else STREAM_POLY
+        script = (STREAM_BYP + (STREAM_LONG_BYP if EARLY else ())) if cw in (4, 5) else (STREAM_POLY + (STREAM_LONG if EARLY else ()))
         n_el = sum(n for _, n in script)
         q = np.concatenate([rng.permutation(256) for _ in range(-(-n_el // 256))]).astype(np.int64)[:n_el] - 128
         q_all += [int(v) for v in q]
@@ -433,7 +438,7 @@ def write_int8_stim(lane, sets, tier):
             fh.write("".join(par_line(p) for p in par))
 
 
-def run_int8(tier, mem=None, sets=None, sim_args="", tol=None, label="int8", stream=True, seed=1):
+def run_int8(tier, mem=None, sets=None, sim_args="", tol=None, label="int8", stream=True, seed=1, extra=""):
     """One int8 TB run of every set (sets: int8_sets) through every control word at tier, then the protocol stream."""
     tol = gm.TIER_TOL[tier] if tol is None else tol
     lane = lane_for("int8", mem)
@@ -445,7 +450,7 @@ def run_int8(tier, mem=None, sets=None, sim_args="", tol=None, label="int8", str
     write_int8_stim(lane, sets, tier)
     st = write_stream_int8(lane, np.random.default_rng([seed, 13]), tier) if stream else None
     clear_got(ALL_ACTS + ("stream",))
-    raw, wall = run_make("int8", sz + " +dump_got" + ("" if stream else " +no_stream") + (" " + sim_args if sim_args else ""))
+    raw, wall = run_make("int8", sz + " +dump_got" + ("" if stream else " +no_stream") + (" " + sim_args if sim_args else ""), extra)
     save_log(f"{label}_int8_t{tier}.log", raw)
     parsed = parse_log(raw, batches * MAX_SIGNALS, ALL_ACTS)
     lines = [f"  {label} int8 tier {tier}: {n_sets} sets x 256 codes x 5 activations, {wall:.0f} s, TB {parsed['status']}"]
@@ -532,6 +537,18 @@ def do_held(fmt, tier, seed):
     else:
         ok, lines, res = run_float(fmt, tier, fp32_held_inputs(seed), list(ALL_ACTS), label="held")
     return ok, lines + [worst_line(fmt, tier, res).replace("WORST", "HELD WORST", 1)]
+
+
+def do_stream_early(fmt, seed):
+    """The protocol stream with lane_link's EARLY_START: sets of 33, 64 and 128 elements (longer than the 32-word FIFO, so a group must
+    start before the set's last word) beside every short one; their group starts are a full K from idle, then K at a time from G_NEXT."""
+    global EARLY
+    if fmt != "int8":
+        raise ValueError("stream-early: the stream test is int8's")
+    EARLY = True
+    sets = {a: [s for s in v if s[0] in ("case", "random")][:8] for a, v in int8_sets(seed).items()}
+    o, lines, _ = run_int8(0, sets=sets, label="stream_early", seed=seed, extra="-GEARLY_START=1")
+    return o, lines
 
 
 def do_protocol(fmt, seed):
@@ -697,7 +714,7 @@ def do_fault(fmt, which):
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--format", required=True, choices=FORMATS)
-    p.add_argument("--run", required=True, choices=("gate", "held", "protocol", "load", "cycles", "fault4", "fault5"))
+    p.add_argument("--run", required=True, choices=("gate", "held", "protocol", "load", "cycles", "fault4", "fault5", "stream-early"))
     p.add_argument("--tier", type=int, default=0, choices=range(gm.NUM_TIERS))
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--sim", choices=("verilator", "vcs"), default="verilator", help="the simulator TB_gpnae runs on")
@@ -716,6 +733,8 @@ def main():
         ok, L = do_held(a.format, a.tier, a.seed)
     elif a.run == "protocol":
         ok, L = do_protocol(a.format, a.seed)
+    elif a.run == "stream-early":
+        ok, L = do_stream_early(a.format, a.seed)
     elif a.run == "load":
         ok, L = do_load(a.format, a.seed)
     elif a.run == "cycles":
@@ -740,12 +759,13 @@ def _engine():
 
 
 regress = _engine()
-RUNS = ("lint", "barrel-mac", "lane-t0", "lane-t1", "lane-t2", "held-t0", "held-t1", "held-t2", "protocol", "load", "cycles", "fault-load", "fault-tier")
+RUNS = ("lint", "barrel-mac", "lane-t0", "lane-t1", "lane-t2", "held-t0", "held-t1", "held-t2", "protocol", "load", "cycles", "fault-load", "fault-tier",
+        "stream-early")
 HELD_FORMATS = ("fp32", "int8")  # held-out gates: bf16's gate is every input already
 
 
 def runs_of(f):
-    return [r for r in RUNS if not r.startswith("held") or f in HELD_FORMATS]
+    return [r for r in RUNS if (not r.startswith("held") or f in HELD_FORMATS) and (r != "stream-early" or f == "int8")]
 ONCE = ("selftest", "check-model", "check-fmt", "check-hier")
 LINT_TOPS = ("fixedPointMultiplyAdd", "gpnae_horner", "barrel_mac", "gpnae_exp_split", "gpnae_coef_mem", "gpnae_act_in", "gpnae_post", "gpnae")  # the Makefile's, and gpnae_tail in bf16
 

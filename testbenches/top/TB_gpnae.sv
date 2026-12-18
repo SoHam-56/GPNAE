@@ -13,7 +13,7 @@
 // After every reset and load the coefficient memory, read hierarchically, must equal regression.py's image (coef_default.mem, coef_loaded.mem).
 // FAULT 1: puts with no credit into a full FIFO, 2: a credited put while the lane pops, 3: an output link one bit wide, 4: a coefficient
 // write while the lane works (the interlock must refuse it: the batch stays the reset image's), 5: tier 3 (a_tier_valid).
-module TB_gpnae #(parameter int FAULT = 0, parameter int OUT_CAP = 64);  // OUT_CAP: the most +out_slots, and the lane's OUT_MAX
+module TB_gpnae #(parameter int FAULT = 0, parameter int OUT_CAP = 64, parameter bit EARLY_START = 1'b0);  // OUT_CAP: the most +out_slots, and the lane's OUT_MAX; EARLY_START: lane_link's
 
   localparam string STIM_DIR = "testbenches/stimulus/";
   localparam int MAX_TOTAL = 1 << 21;  // the most inputs per activation
@@ -177,6 +177,7 @@ module TB_gpnae #(parameter int FAULT = 0, parameter int OUT_CAP = 64);  // OUT_
       .CONTROL_WIDTH(CONTROL_WIDTH),
       .K(LANE_K),
       .OUT_MAX(OUT_CAP),
+      .EARLY_START(EARLY_START),
       .OUT_CRW(1)
   ) dut (
       .clk_i(clk),
