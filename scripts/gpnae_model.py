@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Bit-exact model of the gpnae lane (src/lane/gpnae.sv), element for element: the region each input falls in (the coefficient memory's
 descriptors for the activation and tier), the operand, Horner on the barrel MAC with the region's coefficient set, the post stage;
-bf16's fp32 tail for negative sigmoid past its Q set; int8 in Q4.11 on fixedPointMultiplyAdd. Built on AriL's fpu.py and ipu.py.
+bf16's fp32 tail for negative sigmoid past its Q set; int8 in Q4.11 on fixedPointMultiplyAdd. Built on the library's fpu.py and ipu.py.
 The coefficient memory's reset default is gpnae_coef_default.json, which fit_poly_coeffs.py writes with the RTL's literal tables."""
 import json
 import os
@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))  # the GPNAE repository
-sys.path.insert(0, os.path.join(ROOT, "ArithmeticLibrary", "models"))
+sys.path.insert(0, os.path.join(ROOT, "commonLib", "Arithmetic", "models"))
 import fpu  # noqa: E402
 import ipu  # noqa: E402
 
@@ -38,7 +38,7 @@ IMAGE_END = 0xC0EF1A5E  # the word after Mem.contents() in an image file, so a b
 # Element kinds, the post stage's cases (gpnae_act_in.sv's kind_o).
 K_LIN, K_MUL, K_ONE, K_PASS, K_REFL, K_SAT, K_EXP, K_TAIL = range(8)
 
-# fp32 constants (bf16 takes them rounded to nearest, as sienna_fmt_pkg::from_fp32 does).
+# fp32 constants (bf16 takes them rounded to nearest, as fmt_pkg::from_fp32 does).
 LAMBDA, NEG_LA, ONE, NEG_ONE, TWO, Y0, LOG2E = 0x3F867D5F, 0xBFE10966, 0x3F800000, 0xBF800000, 0x40000000, 0x3FC00000, 0x3FB8AA3B
 LAMBDA_BF16 = 0x3F87  # bf16's lambda rounded up: its multiplier truncates, and 0x3F86 x 0x7F73 gave 0x7F7E, below bf16's max
 TANH_TINY = {23: 0x39B89BA3, 7: 0x3DB9}  # below this |x|, tanh(x) rounds to x: the lane multiplies x by 1.0

@@ -7,9 +7,9 @@
 module TB_barrel_mac;
   localparam int NG = 256;  // groups, as the vector script writes them
   localparam int K = 32;  // gpnae's K (at least the Horner loop + 1)
-  localparam int W = sienna_fmt_pkg::ACTIVATION_DATA_WIDTH;
+  localparam int W = fmt_pkg::ACTIVATION_DATA_WIDTH;
   localparam int AW = 7;
-  localparam string FMT = sienna_fmt_pkg::FORMAT_NAME;
+  localparam string FMT = fmt_pkg::FORMAT_NAME;
 
   logic clk = 1'b0;
   logic rstn = 1'b0;  // reset held from power-up

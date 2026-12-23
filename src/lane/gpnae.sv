@@ -7,7 +7,7 @@
 //                    fp32 E (1 - E) with E = 2^-n P(f) on the same MAC, bf16 E / (1 + E) in fp32 on the tail
 //   tanh             x P_p(x^2), x at tiny |x|, +-1 past the last bound
 //   int8 runs each in Q4.11 on a centered operand (x - c, or |x| - c with P ~ tanh(|x|)), with int8 out; ReLU and linear pass at capture.
-// Three accuracy tiers (tier_i: within 1%, 5%, 10%) each hold their own sets; the define picks the math (sienna_fmt_pkg).
+// Three accuracy tiers (tier_i: within 1%, 5%, 10%) each hold their own sets; the define picks the math (fmt_pkg).
 // Elements run in groups of up to K: captured from the FIFO, classified (gpnae_act_in) on the way into the barrel MAC, post-processed
 // one per cycle (gpnae_post), and retired in order on the output link once K output credits are held.
 // The stages overlap (#3a-2): a group is captured into the barrel MAC while the one before runs its rounds, and a group's results are
@@ -26,7 +26,7 @@ module gpnae
     // K / SET_WORDS whole sets; it starts with SET_JOIN of them (lane_join: enough to fill the barrel's round), or fewer on flush_i. The
     // producer gives a group's sets one function, tier and parameter word (taken at the group's start). 0: groups as before.
     parameter int SET_WORDS     = 0,
-    parameter int SET_JOIN      = gpnae_pkg::lane_join(SET_WORDS, K, 1 << ADDR_LINES, sienna_fmt_pkg::HORNER_STEP_LATENCY),
+    parameter int SET_JOIN      = gpnae_pkg::lane_join(SET_WORDS, K, 1 << ADDR_LINES, fmt_pkg::HORNER_STEP_LATENCY),
     parameter bit EARLY_START   = 1'b0,  // lane_link: a group may start with K words waiting, before the set's last word
     parameter int SET_MAX       = 0,  // set mode: the most sets a group takes (lane_link MAX_SETS; 0: as many as fit)
     // C14: the descriptor and tail-set table (gpnae_desc_tab) is the lane's own (0), or one shared by a group of lanes, given on
@@ -42,7 +42,7 @@ module gpnae
     input logic [CONTROL_WIDTH-1:0] control_word_i,
     input logic                     flush_i,  // set mode: start a group with the sets queued, fewer than lane_join's (tie high otherwise)
     input logic [              1:0] tier_i,  // 0, 1 or 2; held with control_word_i
-    input sienna_fmt_pkg::lane_params_t par_i,  // int8: the input rescale and SELU's output requantize; floats: a 1-bit dummy; taken with
+    input fmt_pkg::lane_params_t par_i,  // int8: the input rescale and SELU's output requantize; floats: a 1-bit dummy; taken with
                                                 // control_word_i as a group starts
 
     // The coefficient memory's load path: a 32-bit word per cycle at gpnae_pkg's word address, taken only while idle_o.
@@ -54,17 +54,17 @@ module gpnae
     input  tail_t                 tail_tab_i[NUM_TIERS]             // DESC_EXT: its tail sets
     // idle_o is per element, not per set: it also rises between a set's groups, so a host must not load until the whole set is out.
 );
-  localparam int DATA_WIDTH = sienna_fmt_pkg::DATA_WIDTH;
+  localparam int DATA_WIDTH = fmt_pkg::DATA_WIDTH;
   localparam int SW = $clog2(K);
   // Pop issued at cycle c -> rd_en at c+1 -> status clear visible c+2 -> data_o(t+2)=mem[rd_ptr(t)], so the word appears at c+3.
   localparam int CAP_LAG = 3;
-  localparam int ACT_IN_LAT = sienna_fmt_pkg::ACT_IN_LATENCY;  // gpnae_act_in, valid_i to valid_o
-  localparam int AL = sienna_fmt_pkg::LANE_ADD_LATENCY;  // gpnae_post's add path, before the second pass reads it
-  localparam bit TAIL = sienna_fmt_pkg::HAS_FLOAT_TAIL;
+  localparam int ACT_IN_LAT = fmt_pkg::ACT_IN_LATENCY;  // gpnae_act_in, valid_i to valid_o
+  localparam int AL = fmt_pkg::LANE_ADD_LATENCY;  // gpnae_post's add path, before the second pass reads it
+  localparam bit TAIL = fmt_pkg::HAS_FLOAT_TAIL;
   // fp32's second post pass, E (1 - E) for negative sigmoid past its pieces: a float build without the tail (gpnae_act_in's EXP_ON_MAC).
   // Each format's extra kind (K_TAIL, K_EXP) drives bookkeeping in the shared lane; its enables are ANDed with these constants, so the
   // other formats' netlists hold none of it (synthesis cannot prove a registered kind never takes a value; a_kind_format checks it does not).
-  localparam bit EXP_PASS = !TAIL && !sienna_fmt_pkg::HAS_REQUANT_EPILOGUE;  // fp32: no float tail (bf16) and no requantize (int8)
+  localparam bit EXP_PASS = !TAIL && !fmt_pkg::HAS_REQUANT_EPILOGUE;  // fp32: no float tail (bf16) and no requantize (int8)
   localparam int FN_SELU = 0, FN_SIG = 1, FN_TANH = 2;
 
   // The front: a group's capture into the input stage and the MAC's loading bank, then its start.
@@ -95,12 +95,12 @@ module gpnae
   // The front group's function, tier and parameters, taken as it starts (the producer may move on to the next set's while it runs),
   // and each half's own copy for the back.
   logic [1:0] fn_q, tier_q;
-  sienna_fmt_pkg::lane_params_t par_q;
+  fmt_pkg::lane_params_t par_q;
   logic [1:0] fn_h[2];
-  sienna_fmt_pkg::lane_params_t par_h[2];
+  fmt_pkg::lane_params_t par_h[2];
   logic [1:0] byp_h, relu_h;
   logic [1:0] fn_b;  // the back's group's
-  sienna_fmt_pkg::lane_params_t par_b;
+  fmt_pkg::lane_params_t par_b;
   logic       relu_b;
   logic [ADDR_LINES:0] grp_words;  // set mode: the group's words, whole sets
   localparam bit SET_MODE = (SET_WORDS > 0) && (SET_WORDS <= K);
@@ -202,7 +202,7 @@ module gpnae
   end
 
   // A circular FIFO: credits let the producer write while the lane pops.
-  lane_fifo #(
+  fifo_1w1r_rdlat2_peek #(
       .DATA_WIDTH(DATA_WIDTH),
       .ADDR_LINES(ADDR_LINES)
   ) input_fifo_inst (
@@ -300,7 +300,7 @@ module gpnae
     desc[D_SIGN] = ld_b;
     desc[D_TANH] = ld_a;
   end
-  if (sienna_fmt_pkg::HAS_FLOAT_TAIL) begin : G_TSET
+  if (fmt_pkg::HAS_FLOAT_TAIL) begin : G_TSET
     always_ff @(posedge clk_i or negedge rstn_i)
       if (!rstn_i) tset <= '0;
       else if ((fstate == F_IDLE || fstate == F_NEXT) && grp_go) tset <= ttab[tsel_i];

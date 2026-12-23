@@ -10,7 +10,7 @@ module gpnae_post
 #(
     parameter int  IW         = 5,  // the element tag's width: $clog2(gpnae's K)
     parameter int  K          = 32,
-    localparam int DATA_WIDTH = sienna_fmt_pkg::DATA_WIDTH
+    localparam int DATA_WIDTH = fmt_pkg::DATA_WIDTH
 ) (
     input logic clk_i,
     input logic rstn_i,
@@ -25,7 +25,7 @@ module gpnae_post
     input logic [                 23:0] aux_i,  // int8: the rescale product r
     input logic [            ACT_W-1:0] p_i,  // P from the barrel MAC
     input logic [            ACT_W-1:0] e_i,  // fp32 K_EXP: E = P 2^-n, made as P was buffered
-    input sienna_fmt_pkg::lane_params_t par_i,
+    input fmt_pkg::lane_params_t par_i,
 
     input  logic [DATA_WIDTH-1:0] byp_x_i,
     input  logic [DATA_WIDTH-1:0] byp_next_i,  // byp_x_i's word one cycle early (int8: its ReLU compare is registered)
@@ -51,8 +51,8 @@ module gpnae_post
   localparam logic signed [15:0] SELU_SAT = -16'sd3601;  // -lambda*alpha in Q4.11
   localparam logic signed [15:0] ONE_Q11 = 16'sd2048;
   localparam logic signed [15:0] LAMBDA_Q14 = 16'sd17215;  // lambda in Q1.14
-  localparam int RQ_LAT = sienna_fmt_pkg::REQUANT_LATENCY;
-  localparam int PM_LAT = sienna_fmt_pkg::POST_MUL_LATENCY;
+  localparam int RQ_LAT = fmt_pkg::REQUANT_LATENCY;
+  localparam int PM_LAT = fmt_pkg::POST_MUL_LATENCY;
   localparam int B_LAT = PM_LAT + RQ_LAT;  // after the operand register: int24Multiplier, then int8Requantizer
 
   // sigmoid: round(256 y) - 128 = ((y + 4) >> 3) - 128 for y in Q4.11, clamped to int8. 128 * 8 = 1024 exactly, so that is
@@ -182,11 +182,11 @@ module gpnae_post
   localparam logic [ACT_W-1:0] ONE = 32'h3F800000;
   localparam logic [ACT_W-1:0] NEG_ONE = 32'hBF800000;
 `endif
-  localparam int ML = sienna_fmt_pkg::LANE_MUL_LATENCY;
-  localparam int AL = sienna_fmt_pkg::LANE_ADD_LATENCY;
+  localparam int ML = fmt_pkg::LANE_MUL_LATENCY;
+  localparam int AL = fmt_pkg::LANE_ADD_LATENCY;
   localparam logic [ACT_W-1:0] S = {1'b1, {(ACT_W - 1) {1'b0}}};
   localparam int SW = $clog2(K);
-  localparam bit EXP_PASS = !sienna_fmt_pkg::HAS_FLOAT_TAIL;  // fp32's K_EXP: its 1 - E and second pass, none of it in bf16
+  localparam bit EXP_PASS = !fmt_pkg::HAS_FLOAT_TAIL;  // fp32's K_EXP: its 1 - E and second pass, none of it in bf16
 
   // B: the multiply's operands, result, valid, and the tags riding beside it; d_buf holds fp32's 1 - E for the second pass.
   logic [ACT_W-1:0] d_buf[K];
@@ -210,7 +210,7 @@ module gpnae_post
 `endif
 
   assign unused_in = ^{aux_i, par_i, neg_i, byp_next_i};
-  assign byp_y_o = byp_relu_i ? sienna_fmt_pkg::fmt_relu(byp_x_i, '0) : byp_x_i;  // ReLU: +0 for a negative word
+  assign byp_y_o = byp_relu_i ? fmt_pkg::fmt_relu(byp_x_i, '0) : byp_x_i;  // ReLU: +0 for a negative word
 
   // A: P, or the limit.
   always_ff @(posedge clk_i or negedge rstn_i)

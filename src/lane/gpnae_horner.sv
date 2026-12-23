@@ -5,7 +5,7 @@
 // c_i is sampled HORNER_COEFFICIENT_LAG cycles later; y_o and done_o come HORNER_STEP_LATENCY cycles after valid_i. A new step may
 // start every cycle.
 module gpnae_horner #(
-    localparam int ACT_W = sienna_fmt_pkg::ACTIVATION_DATA_WIDTH
+    localparam int ACT_W = fmt_pkg::ACTIVATION_DATA_WIDTH
 ) (
     input  logic             clk_i,
     input  logic             rstn_i,
@@ -17,8 +17,8 @@ module gpnae_horner #(
     output logic [ACT_W-1:0] y_o,
     output logic             done_o
 );
-  localparam int LAG = sienna_fmt_pkg::HORNER_COEFFICIENT_LAG;
-  localparam int LOOP = sienna_fmt_pkg::HORNER_STEP_LATENCY;
+  localparam int LAG = fmt_pkg::HORNER_COEFFICIENT_LAG;
+  localparam int LOOP = fmt_pkg::HORNER_STEP_LATENCY;
 
 `ifdef FMT_INT8
   // One register, then the fixed-point multiply-add, which takes the coefficient at its add stage, three cycles after valid_i.
@@ -51,9 +51,9 @@ module gpnae_horner #(
                                                             .product_o(prod), .done_o(prod_v));
   fmt_add #(.DATA_WIDTH(ACT_W)) ADD (.clk_i(clk_i), .rstn_i(rstn_i), .valid_i(prod_v), .a_i(c_i), .b_i(prod), .sum_o(y_o),
                                      .done_o(done_o));
-  if (LAG != sienna_fmt_pkg::LANE_MUL_LATENCY || LOOP != LAG + sienna_fmt_pkg::LANE_ADD_LATENCY) begin : G_BAD_LATENCY
-    $fatal(1, "gpnae_horner: the float step is the lane multiply (%0d) then add (%0d), not lag %0d loop %0d", sienna_fmt_pkg::LANE_MUL_LATENCY,
-           sienna_fmt_pkg::LANE_ADD_LATENCY, LAG, LOOP);
+  if (LAG != fmt_pkg::LANE_MUL_LATENCY || LOOP != LAG + fmt_pkg::LANE_ADD_LATENCY) begin : G_BAD_LATENCY
+    $fatal(1, "gpnae_horner: the float step is the lane multiply (%0d) then add (%0d), not lag %0d loop %0d", fmt_pkg::LANE_MUL_LATENCY,
+           fmt_pkg::LANE_ADD_LATENCY, LAG, LOOP);
   end
 `endif
 

@@ -1,7 +1,7 @@
 `timescale 1ns / 100ps
 
 // The lane's input stage, one element per cycle: from its word and the tier's descriptors, the element's kind (the post stage's case),
-// its coefficient set (base, degree) and the barrel MAC's operand. Its outputs come sienna_fmt_pkg::ACT_IN_LATENCY cycles after valid_i.
+// its coefficient set (base, degree) and the barrel MAC's operand. Its outputs come fmt_pkg::ACT_IN_LATENCY cycles after valid_i.
 // Floats (LANE_MUL_LATENCY + 2): SELU x, sigmoid |x| (fp32 beyond its pieces for x < 0: f of k = |x| log2 e, with n), tanh x^2, on one fmt_mul.
 // int8 (LANE_MUL_LATENCY + 5): x = rescale(q) on int16Multiplier, then over four stages the product rounded by the shift, x saturated with its
 // sign and magnitude, the piece and kind with the centered operand x - c (SELU) or |x| - c, and the coefficient base, with the descriptor's
@@ -10,7 +10,7 @@ module gpnae_act_in
   import gpnae_pkg::*;
 #(
     parameter int  IW         = 5,  // the element tag's width: $clog2(gpnae's K)
-    localparam int DATA_WIDTH = sienna_fmt_pkg::DATA_WIDTH
+    localparam int DATA_WIDTH = fmt_pkg::DATA_WIDTH
 ) (
     input logic                          clk_i,
     input logic                          rstn_i,
@@ -19,7 +19,7 @@ module gpnae_act_in
     input logic [        DATA_WIDTH-1:0] word_i,  // the element as captured
     input logic [                   1:0] fn_i,  // 0 SELU, 1 sigmoid, 2 tanh
     input desc_t                         desc_i[NUM_DESC],
-    input sienna_fmt_pkg::lane_params_t  par_i,  // int8: the input rescale; floats: a 1-bit dummy
+    input fmt_pkg::lane_params_t  par_i,  // int8: the input rescale; floats: a 1-bit dummy
 
     output logic                   valid_o,
     output logic [         IW-1:0] idx_o,
@@ -33,7 +33,7 @@ module gpnae_act_in
     output logic                   under_o,  // fp32 K_EXP: E is 0
     output logic [           23:0] aux_o  // int8: the rescale product r, SELU's post operand; floats 0
 );
-  localparam int MUL_LAT = sienna_fmt_pkg::LANE_MUL_LATENCY;
+  localparam int MUL_LAT = fmt_pkg::LANE_MUL_LATENCY;
   /* verilator lint_off UNUSEDPARAM */
   localparam int FN_SELU = 0, FN_SIG = 1, FN_TANH = 2;  // int8 runs tanh in the else
   /* verilator lint_on UNUSEDPARAM */
@@ -133,9 +133,9 @@ module gpnae_act_in
 `endif
   /* verilator lint_on UNUSEDSIGNAL */
 
-  if (MUL_LAT < 1 || sienna_fmt_pkg::ACT_IN_LATENCY != MUL_LAT + 5) begin : G_BAD_LAT
+  if (MUL_LAT < 1 || fmt_pkg::ACT_IN_LATENCY != MUL_LAT + 5) begin : G_BAD_LAT
     $fatal(1, "gpnae_act_in: int8's rescale is a register, int16Multiplier's LANE_MUL_LATENCY cycles, then four stages; LANE_MUL_LATENCY %0d, ACT_IN_LATENCY %0d", MUL_LAT,
-           sienna_fmt_pkg::ACT_IN_LATENCY);
+           fmt_pkg::ACT_IN_LATENCY);
   end
 
   assign unused_desc = ^{desc_i[0].exp_base, desc_i[0].exp_deg, desc_i[1].exp_base, desc_i[1].exp_deg, desc_i[2].exp_base,
@@ -285,7 +285,7 @@ module gpnae_act_in
   localparam logic [ACT_W-1:0] T_TINY = 32'h39B89BA3;  // and below 3.5211e-4 in fp32
   localparam logic [ACT_W-1:0] LOG2E = 32'h3FB8AA3B;
 `endif
-  localparam bit EXP_ON_MAC = !sienna_fmt_pkg::HAS_FLOAT_TAIL;  // fp32: beyond its pieces, negative sigmoid is 2^-n P(f) on the MAC
+  localparam bit EXP_ON_MAC = !fmt_pkg::HAS_FLOAT_TAIL;  // fp32: beyond its pieces, negative sigmoid is 2^-n P(f) on the MAC
   localparam int SPLIT_LAT = EXP_ON_MAC ? 1 : 0;  // one more stage for the split's second register (its two shifts and priority find were 1.27 ns at 45 nm)
 
   // The class that rides beside the multiply.
@@ -334,8 +334,8 @@ module gpnae_act_in
   if (MUL_LAT < 3) begin : G_BAD_LAT
     $fatal(1, "gpnae_act_in: the class takes 3 stages beside the multiply, LANE_MUL_LATENCY is %0d", MUL_LAT);
   end
-  if (sienna_fmt_pkg::ACT_IN_LATENCY != MUL_LAT + 2 + SPLIT_LAT) begin : G_BAD_ACT_LAT
-    $fatal(1, "gpnae_act_in: the float path is LANE_MUL_LATENCY + 2 + %0d, not ACT_IN_LATENCY %0d", SPLIT_LAT, sienna_fmt_pkg::ACT_IN_LATENCY);
+  if (fmt_pkg::ACT_IN_LATENCY != MUL_LAT + 2 + SPLIT_LAT) begin : G_BAD_ACT_LAT
+    $fatal(1, "gpnae_act_in: the float path is LANE_MUL_LATENCY + 2 + %0d, not ACT_IN_LATENCY %0d", SPLIT_LAT, fmt_pkg::ACT_IN_LATENCY);
   end
 
   assign unused_in = ^{par_i, desc_i[0].center, desc_i[0].frac, desc_i[1].center, desc_i[1].frac, desc_i[2].center, desc_i[2].frac,

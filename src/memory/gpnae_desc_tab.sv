@@ -75,7 +75,7 @@ module gpnae_desc_tab
   end
   assign desc_o = desc;
 
-  if (sienna_fmt_pkg::HAS_FLOAT_TAIL) begin : G_TAIL
+  if (fmt_pkg::HAS_FLOAT_TAIL) begin : G_TAIL
     tail_t tail[NUM_TIERS];
     always_ff @(posedge clk_i or negedge rstn_i)
       if (!rstn_i) for (int t = 0; t < NUM_TIERS; t++) tail[t] <= def_tail(t);

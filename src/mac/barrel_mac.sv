@@ -12,7 +12,7 @@
 module barrel_mac #(
     parameter int  K           = 32,
     parameter int  COEF_ADDR_W = 7,
-    localparam int ACT_W       = sienna_fmt_pkg::ACTIVATION_DATA_WIDTH
+    localparam int ACT_W       = fmt_pkg::ACTIVATION_DATA_WIDTH
 ) (
     input logic clk_i,
     input logic rstn_i,
@@ -38,8 +38,8 @@ module barrel_mac #(
     output logic             busy_o,
     output logic             done_o
 );
-  localparam int LOOP    = sienna_fmt_pkg::HORNER_STEP_LATENCY;  // the Horner recurrence: issue to write-back
-  localparam int LAG     = sienna_fmt_pkg::HORNER_COEFFICIENT_LAG;  // the coefficient is wanted this long after the issue
+  localparam int LOOP    = fmt_pkg::HORNER_STEP_LATENCY;  // the Horner recurrence: issue to write-back
+  localparam int LAG     = fmt_pkg::HORNER_COEFFICIENT_LAG;  // the coefficient is wanted this long after the issue
   localparam int READ    = gpnae_pkg::COEF_READ_LATENCY;  // the memory's address-to-data cycles
   localparam int MIN_PER = LOOP + 1;  // write-back lands a cycle after that
   localparam int SW      = $clog2(K);

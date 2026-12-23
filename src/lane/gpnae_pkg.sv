@@ -5,7 +5,7 @@ package gpnae_pkg;
   /* verilator lint_save */
   /* verilator lint_off UNUSEDPARAM */  // a package of constants: no single module reads every one
   /* verilator lint_off UNUSEDSIGNAL */  // the field decodes take the load path's 32-bit word
-  localparam int ACT_W = sienna_fmt_pkg::ACTIVATION_DATA_WIDTH;
+  localparam int ACT_W = fmt_pkg::ACTIVATION_DATA_WIDTH;
   localparam int COEF_WORDS = 128;  // coefficient words, ACT_W bits each
   localparam int COEF_ADDR_W = 7;
   localparam int COEF_READ_LATENCY = 2;  // gpnae_coef_mem: raddr_i to rdata_o

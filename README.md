@@ -111,7 +111,7 @@ Lookup tables and short series take fewer cycles at reduced precision or with fe
 
 ## Interface
 
-`gpnae` is one lane; SIENNA instantiates 32 or 128 of them. Its stream ports are *credit links* (`credit_link_if`, in ArithmeticLibrary): the receiver grants one credit per free slot, and the sender puts only while it holds one.
+`gpnae` is one lane; SIENNA instantiates 32 or 128 of them. Its stream ports are *credit links* (`credit_link_if`, in commonLib): the receiver grants one credit per free slot, and the sender puts only while it holds one.
 
 | Port or parameter | What it is |
 |---|---|
@@ -223,7 +223,7 @@ What maps to what:
 | `-j`, `--build-jobs`, `--threads`, `SIM_THREADS` | `-j<cores>` (compile) | VCS simulates on one thread |
 | `OPT_FAST=-O0`, `LARGE_CODE=1`, `USE_CCACHE` | not applicable | Verilator build workarounds |
 | `/* verilator lint_off ... */`, `scripts/lint_waivers.vlt` | ignored | comments to VCS; the waiver file is Verilator's |
-| `--lint-only -Wall` (the lint points) | `+lint=all` (ArithmeticLibrary's scripts/vcs_lint.py) | reported, not gated, until `vcs_lint_baseline.txt` is recorded |
+| `--lint-only -Wall` (the lint points) | `+lint=all` (commonLib's scripts/vcs_lint.py) | reported, not gated, until `vcs_lint_baseline.txt` is recorded |
 | `check-hier` (Verilator's `--xml-only` hierarchy) | not applicable | listed as N/A |
 
 ---

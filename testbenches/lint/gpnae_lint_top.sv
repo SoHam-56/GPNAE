@@ -6,7 +6,7 @@
 module gpnae_lint_top
   import gpnae_pkg::*;
 #(
-    localparam int DATA_WIDTH = sienna_fmt_pkg::DATA_WIDTH
+    localparam int DATA_WIDTH = fmt_pkg::DATA_WIDTH
 ) (
     input  logic                         clk_i,
     input  logic                         rstn_i,
@@ -18,7 +18,7 @@ module gpnae_lint_top
     input  logic                         out_credit_i,
     input  logic [2:0]                   control_word_i,
     input  logic [1:0]                   tier_i,
-    input  sienna_fmt_pkg::lane_params_t par_i,
+    input  fmt_pkg::lane_params_t par_i,
     input  logic                         coef_wr_i,
     input  logic [LOAD_ADDR_W-1:0]       coef_addr_i,
     input  logic [31:0]                  coef_data_i,

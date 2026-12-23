@@ -7,7 +7,7 @@ Runs (--run): gate (the gate inputs: every finite bf16 input; fp32 a dense grid,
 code at every set, the scale sweeps included, and the protocol stream), protocol (random batches of 30 under output back-pressure, ReLU
 and linear too), load (the image of loaded_image() written through the load path after every reset), cycles (steady-state cycles per
 element on N(0,1), U[-8, 8] and the slowest inputs, against gpnae_fit_study.log's estimates), fault4 and fault5 (FAULT 4 and 5 must
-fire their assertions). make regression runs its points through ArithmeticLibrary's engine (--action)."""
+fire their assertions). make regression runs its points through commonLib's engine (--action)."""
 
 import argparse
 import os
@@ -21,7 +21,7 @@ import numpy as np
 ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))  # gpnae_model and the helpers
 import gpnae_model as gm  # noqa: E402
-sys.path.insert(0, os.path.join(ROOT, "ArithmeticLibrary", "models"))
+sys.path.insert(0, os.path.join(ROOT, "commonLib", "Arithmetic", "models"))
 import truefn  # noqa: E402  the true-function gate library
 import fourstate  # noqa: E402  4-state safe parsing: an x or z word fails its test by name
 TB_DIR = os.path.join(ROOT, "testbenches")
@@ -747,12 +747,12 @@ def main():
     sys.exit(0 if ok else 1)
 
 
-# ── make regression: points through ArithmeticLibrary's engine ──
+# ── make regression: points through commonLib's engine ──
 
 def _engine():
     """The library's make regression engine, under its own name (SIENNA and SystolicMesh each have a regression.py too)."""
     import importlib.util
-    s = importlib.util.spec_from_file_location("aril_regress", os.path.join(ROOT, "ArithmeticLibrary", "scripts", "regress.py"))
+    s = importlib.util.spec_from_file_location("lib_regress", os.path.join(ROOT, "commonLib", "scripts", "regress.py"))
     m = importlib.util.module_from_spec(s)
     s.loader.exec_module(m)
     return m

@@ -19,9 +19,9 @@ module TB_gpnae #(parameter int FAULT = 0, parameter int OUT_CAP = 64, parameter
   localparam int MAX_TOTAL = 1 << 21;  // the most inputs per activation
   localparam int MAX_BATCHES = MAX_TOTAL / 8;
   int NUM_BATCHES = 1, SIGNALS_PER_BATCH = 32, TIMEOUT_CYCLES = 400000, TIER = 0, TOTAL = 32;
-  localparam int DATA_WIDTH = sienna_fmt_pkg::DATA_WIDTH;
-  localparam string FMT_NAME = sienna_fmt_pkg::FORMAT_NAME;
-  localparam bit IS_INT = sienna_fmt_pkg::HAS_REQUANT_EPILOGUE;  // int8: lane parameters per batch, ReLU and linear always, the stream
+  localparam int DATA_WIDTH = fmt_pkg::DATA_WIDTH;
+  localparam string FMT_NAME = fmt_pkg::FORMAT_NAME;
+  localparam bit IS_INT = fmt_pkg::HAS_REQUANT_EPILOGUE;  // int8: lane parameters per batch, ReLU and linear always, the stream
   localparam int ADDR_LINES = 5;
   localparam int CONTROL_WIDTH = 3;  // as SIENNA drives the lane: 001 SELU .. 101 linear
   localparam int IN_SLOTS = 1 << ADDR_LINES;  // the lane advertises its FIFO
@@ -38,7 +38,7 @@ module TB_gpnae #(parameter int FAULT = 0, parameter int OUT_CAP = 64, parameter
   reg [7:0] gp_shx = '0, gp_zin = '0, gp_shout = '0, gp_zout = '0;
   reg [31:0] gp_mout = '0;
   reg [79:0] par[0:MAX_BATCHES-1];
-  sienna_fmt_pkg::lane_params_t lane_par;
+  fmt_pkg::lane_params_t lane_par;
   assign lane_par = IS_INT ? $bits(lane_par)'({gp_mx, gp_shx[4:0], gp_zin, gp_mout[23:0], gp_shout[5:0], gp_zout}) : '0;
   reg cwr = 1'b0;
   logic lane_idle;  // the lane's idle_o: a write is taken only while it is high
@@ -57,7 +57,7 @@ module TB_gpnae #(parameter int FAULT = 0, parameter int OUT_CAP = 64, parameter
   reg [31:0] img_def[0:IMG_N], img_load[0:IMG_N];  // the reset default's and the loaded image's fields, Mem.contents() order
   int coef_checks = 0, coef_bad = 0;
   gpnae_pkg::tail_t cc_tail[gpnae_pkg::NUM_TIERS];
-  if (sienna_fmt_pkg::HAS_FLOAT_TAIL) begin : G_CC_TAIL
+  if (fmt_pkg::HAS_FLOAT_TAIL) begin : G_CC_TAIL
     for (genvar t = 0; t < gpnae_pkg::NUM_TIERS; t++) begin : G_T
       assign cc_tail[t] = dut.ttab[t];
     end
@@ -107,7 +107,7 @@ module TB_gpnae #(parameter int FAULT = 0, parameter int OUT_CAP = 64, parameter
         coef_field(where, $sformatf("tier %0d descriptor %0d frac", t, d), ab + gpnae_pkg::F_FRAC, 32'(q.frac), loaded ? img_load[k+7] : img_def[k+7], bad);
         k += 8;
       end
-    if (sienna_fmt_pkg::HAS_FLOAT_TAIL)
+    if (fmt_pkg::HAS_FLOAT_TAIL)
       for (int t = 0; t < gpnae_pkg::NUM_TIERS; t++) begin
         ab = gpnae_pkg::A_TAIL + gpnae_pkg::TAIL_STRIDE * t;
         for (int j = 0; j < gpnae_pkg::TAIL_MAXC; j++)

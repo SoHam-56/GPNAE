@@ -2,41 +2,41 @@
 PRJ_DIR = $(shell pwd)
 SRC_DIR = $(PRJ_DIR)/src
 TB_DIR = $(PRJ_DIR)/testbenches
-ARIL = $(PRJ_DIR)/ArithmeticLibrary
+LIB = $(PRJ_DIR)/commonLib
 
-# The build's precision: FMT=fp32 (default), bf16 or int8; FMT_DEF is the define sienna_fmt_pkg reads (ArithmeticLibrary's fmt.mk).
-include $(ARIL)/scripts/fmt.mk
-# The simulator: SIM ?= verilator, or vcs (ArithmeticLibrary's sim.mk: plain VCS builds, TRACE=1, XPROP=1, RANDINIT=1); make vcs runs TB_gpnae on VCS.
+# The build's precision: FMT=fp32 (default), bf16 or int8; FMT_DEF is the define fmt_pkg reads (commonLib's fmt.mk).
+include $(LIB)/scripts/fmt.mk
+# The simulator: SIM ?= verilator, or vcs (commonLib's sim.mk: plain VCS builds, TRACE=1, XPROP=1, RANDINIT=1); make vcs runs TB_gpnae on VCS.
 VCS_LINT_BASELINE = $(PRJ_DIR)/vcs_lint_baseline.txt
-include $(ARIL)/scripts/sim.mk
+include $(LIB)/scripts/sim.mk
 
 VERILATOR = verilator
 
 # The lane: the format package, the credit interface, the units every format's math modules may pick, then gpnae's own files.
 DESIGN_FILES = \
-	$(ARIL)/src/fmt/sienna_fmt_pkg.sv \
-	$(ARIL)/src/credit/credit_link_if.sv \
-	$(ARIL)/src/credit/credit_counter.sv \
-	$(ARIL)/src/credit/credit_link_checker.sv \
-	$(ARIL)/src/fmt/fmt_mul.sv \
-	$(ARIL)/src/fmt/fmt_add.sv \
-	$(ARIL)/src/multipliers/R4Booth.sv \
-	$(ARIL)/src/multipliers/karatsubaUnsigned.sv \
-	$(ARIL)/src/multipliers/fp32Multiplier.sv \
-	$(ARIL)/src/adders/LZC.sv \
-	$(ARIL)/src/adders/fp32Adder.sv \
-	$(ARIL)/src/multipliers/bf16Multiplier.sv \
-	$(ARIL)/src/multipliers/bf16WideMultiplier.sv \
-	$(ARIL)/src/adders/bf16Adder.sv \
-	$(ARIL)/src/converters/fp32ToBf16.sv \
-	$(ARIL)/src/multipliers/int8Multiplier.sv \
-	$(ARIL)/src/adders/int32Adder.sv \
-	$(ARIL)/src/multipliers/intMulPipe.sv \
-	$(ARIL)/src/multipliers/int16Multiplier.sv \
-	$(ARIL)/src/multipliers/int24Multiplier.sv \
-	$(ARIL)/src/quantized/int8Requantizer.sv \
+	$(LIB)/Arithmetic/src/fmt/fmt_pkg.sv \
+	$(LIB)/Credit/src/credit_link_if.sv \
+	$(LIB)/Credit/src/credit_counter.sv \
+	$(LIB)/Credit/src/credit_link_checker.sv \
+	$(LIB)/Arithmetic/src/fmt/fmt_mul.sv \
+	$(LIB)/Arithmetic/src/fmt/fmt_add.sv \
+	$(LIB)/Arithmetic/src/multipliers/R4Booth.sv \
+	$(LIB)/Arithmetic/src/multipliers/karatsubaUnsigned.sv \
+	$(LIB)/Arithmetic/src/multipliers/fp32Multiplier.sv \
+	$(LIB)/Arithmetic/src/adders/LZC.sv \
+	$(LIB)/Arithmetic/src/adders/fp32Adder.sv \
+	$(LIB)/Arithmetic/src/multipliers/bf16Multiplier.sv \
+	$(LIB)/Arithmetic/src/multipliers/bf16WideMultiplier.sv \
+	$(LIB)/Arithmetic/src/adders/bf16Adder.sv \
+	$(LIB)/Arithmetic/src/converters/fp32ToBf16.sv \
+	$(LIB)/Arithmetic/src/multipliers/int8Multiplier.sv \
+	$(LIB)/Arithmetic/src/adders/int32Adder.sv \
+	$(LIB)/Arithmetic/src/multipliers/intMulPipe.sv \
+	$(LIB)/Arithmetic/src/multipliers/int16Multiplier.sv \
+	$(LIB)/Arithmetic/src/multipliers/int24Multiplier.sv \
+	$(LIB)/Arithmetic/src/quantized/int8Requantizer.sv \
 	$(SRC_DIR)/lane/gpnae_pkg.sv \
-	$(SRC_DIR)/link/lane_fifo.sv \
+	$(LIB)/Memory/src/fifo/fifo_1w1r_rdlat2_peek.sv \
 	$(SRC_DIR)/link/lane_link.sv \
 	$(SRC_DIR)/mac/fixedPointMultiplyAdd.sv \
 	$(SRC_DIR)/lane/gpnae_horner.sv \
@@ -146,7 +146,7 @@ else
 endif
 
 LINT_TOPS = fixedPointMultiplyAdd gpnae_horner barrel_mac gpnae_exp_split gpnae_coef_mem gpnae_desc_tab gpnae_act_in gpnae_post gpnae
-# make lint SIM=vcs: VCS's +lint=all of each top, with and without SYNTHESIS (ArithmeticLibrary's scripts/vcs_lint.py; reported until vcs_lint_baseline.txt holds it)
+# make lint SIM=vcs: VCS's +lint=all of each top, with and without SYNTHESIS (commonLib's scripts/vcs_lint.py; reported until vcs_lint_baseline.txt holds it)
 # gpnae is linted through testbenches/lint/gpnae_lint_top.sv: VCS rejects a top whose interface ports are unconnected (Error-[SV-UIP])
 lint:
 ifeq ($(SIM),vcs)
@@ -156,9 +156,9 @@ ifeq ($(SIM),vcs)
 	  $(call vcs_lint,$$t $(FMT) sim,$$top,$(DESIGN_FILES) $$ex,$(FMT_DEF)) || rc=1; done; exit $$rc
 else
 	@for t in $(LINT_TOPS) $(if $(filter bf16,$(FMT)),gpnae_tail); do \
-	  bash $(ARIL)/scripts/lint.sh "lint $$t $(FMT)" -Wall -Wno-fatal -DSYNTHESIS $(FMT_DEF) --top-module $$t $(PRJ_DIR)/scripts/lint_waivers.vlt $(DESIGN_FILES) || exit 1; \
-	  bash $(ARIL)/scripts/lint.sh "lint $$t $(FMT) sim" -Wall -Wno-fatal $(FMT_DEF) --top-module $$t $(PRJ_DIR)/scripts/lint_waivers.vlt $(DESIGN_FILES) || exit 1; done
-	@$(PYTHON) $(ARIL)/scripts/declared_first.py --label "gpnae $(FMT)" --top gpnae $(patsubst +define+%,-D %,$(FMT_DEF)) -D SYNTHESIS $(DESIGN_FILES)
+	  bash $(LIB)/scripts/lint.sh "lint $$t $(FMT)" -Wall -Wno-fatal -DSYNTHESIS $(FMT_DEF) --top-module $$t $(PRJ_DIR)/scripts/lint_waivers.vlt $(DESIGN_FILES) || exit 1; \
+	  bash $(LIB)/scripts/lint.sh "lint $$t $(FMT) sim" -Wall -Wno-fatal $(FMT_DEF) --top-module $$t $(PRJ_DIR)/scripts/lint_waivers.vlt $(DESIGN_FILES) || exit 1; done
+	@$(PYTHON) $(LIB)/scripts/declared_first.py --label "gpnae $(FMT)" --top gpnae $(patsubst +define+%,-D %,$(FMT_DEF)) -D SYNTHESIS $(DESIGN_FILES)
 	@# The top bench elaborates: its hierarchical references into the lane resolve (a renamed lane signal broke every lane point, 2026-12-18).
 	@if verilator --lint-only --timing --assert --sv -Wno-fatal -Wno-lint -Wno-style $(FMT_DEF) -I$(SRC_DIR) -I$(TB_DIR) --top-module $(TOP_MODULE) \
 	  $(DESIGN_FILES) $(TB_DIR)/top/$(TESTBENCH) 2>&1 | command grep '%Error'; then echo "lint TB_gpnae $(FMT): FAIL"; exit 1; \
@@ -172,12 +172,12 @@ else
 	else echo "lint control FAIL (sim): a warning planted in gpnae.sv did not show without SYNTHESIS"; rm -rf $$t; exit 1; fi; rm -rf $$t
 endif
 
-# check-fmt: the allowlist is the package and ArithmeticLibrary's units, and GPNAE's define-selected math modules.
-FMT_ALLOW = ^(ArithmeticLibrary/.*|src/(lane/gpnae_act_in|lane/gpnae_post|memory/gpnae_coef_def_pkg|memory/gpnae_coef_mem|lane/gpnae_horner)\.sv)$$
+# check-fmt: the allowlist is the package and commonLib's units, and GPNAE's define-selected math modules.
+FMT_ALLOW = ^(commonLib/.*|src/(lane/gpnae_act_in|lane/gpnae_post|memory/gpnae_coef_def_pkg|memory/gpnae_coef_mem|lane/gpnae_horner)\.sv)$$
 check-fmt:
-	@bash $(ARIL)/scripts/check_fmt.sh $(PRJ_DIR) '$(FMT_ALLOW)' && echo "check-fmt OK: the tree passes" || { echo "check-fmt FAIL: the tree"; exit 1; }
+	@bash $(LIB)/scripts/check_fmt.sh $(PRJ_DIR) '$(FMT_ALLOW)' && echo "check-fmt OK: the tree passes" || { echo "check-fmt FAIL: the tree"; exit 1; }
 	@t=$$(mktemp -d); mkdir -p $$t/src/lane; cp $(SRC_DIR)/lane/gpnae.sv $$t/src/lane/; echo '// EXP_W' >> $$t/src/lane/gpnae.sv; \
-	if bash $(ARIL)/scripts/check_fmt.sh $$t '$(FMT_ALLOW)' > $$t/c4.log; then echo "check-fmt FAIL: C4 planted EXP_W passed"; exit 1; \
+	if bash $(LIB)/scripts/check_fmt.sh $$t '$(FMT_ALLOW)' > $$t/c4.log; then echo "check-fmt FAIL: C4 planted EXP_W passed"; exit 1; \
 	elif ! /usr/bin/grep -q '^check-fmt: 1 RTL files outside the allowlist, 1 naming a precision$$' $$t/c4.log; then echo "check-fmt FAIL: C4 failed for another reason"; cat $$t/c4.log; exit 1; \
 	else echo "check-fmt OK: C4 planted EXP_W in gpnae.sv fails"; fi; rm -rf $$t
 
